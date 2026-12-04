@@ -1,0 +1,15 @@
+build/
+__pycache__/
+*.npy
+goldens/*
+# Phase 8.0: the long / needle prompt token ids are committed (stdlib text and synthetic needles, not private)
+!goldens/long/
+goldens/long/*/*
+!goldens/long/*/tokens.json
+.venv/
+.claude/
+# 8.0 review: 192K/256K sets are for optional 8.9; regenerate with make_long.py / needles.py (copies on the box)
+goldens/long/l192k/
+goldens/long/l256k/
+goldens/long/n256k_*/
+goldens/

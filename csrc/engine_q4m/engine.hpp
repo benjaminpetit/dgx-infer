@@ -1,0 +1,325 @@
+#pragma once
+// q4m reference engine (docs/qwen4_plan.md Q2): the slow, literal CUDA forward of qwen4_moe. One class owning the weights, the
+// recurrent / KV state and a scratch arena; every public entry point takes and returns host arrays (bf16 as uint16 bit patterns)
+// or runs end to end on the device. No kernel here is tuned: this is the correctness reference for Q3+.
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "engine_q4m/ops.hpp"
+#include "engine_q4m/weights.hpp"
+
+namespace q4m {
+
+struct FastCtl;  // fast.hpp (Q5 declarations below only name pointers to it)
+
+struct HostTensor {
+  std::string dtype;  // bf16 f32 i32 i64 u8
+  std::vector<int64_t> shape;
+  std::vector<uint8_t> data;
+};
+
+struct EngineConfig {
+  std::vector<int> layers;  // empty = all
+  bool load_ple = true, load_mtp = true, load_experts = true, load_lm_head = true, verify = false;
+  int max_seq = 8192;
+  bool kv_fp8 = false;
+  int moe_mode = 0;      // 0 = NVFP4 experts through mma.sync block-scaled FP4 (A4 activations), 1 = exact fp32 emulation of the same operands
+  size_t arena_mib = 6144;
+};
+
+class Engine {
+ public:
+  Engine(const std::string& model_dir, const EngineConfig& cfg);
+  ~Engine();
+
+  const ModelConfig& model() const { return c_; }
+  const LoadReport& load_report() const { return rep_; }
+  void reset();      // main model state: GDN, KV, PLE context, position
+  void mtp_reset();  // MTP layer KV
+  int pos() const { return pos_; }
+  void set_tap(bool v) { tap_ = v; }
+  void set_kv_fp8(bool v) { kv_fp8_ = v; }
+  void set_moe_mode(int m) { moe_mode_ = m; }
+  std::map<std::string, HostTensor> take_taps();
+
+  // One decoder layer teacher-forced on a host state X [T,4H] (bf16 bits); `ids` are the new tokens (PLE at layer 1), pos0 the
+  // position of row 0 (must equal the layer's KV length).
+  std::vector<uint16_t> layer(int L, const std::vector<uint16_t>& X, const std::vector<int64_t>& ids, int pos0);
+  // MoE block on x [T,H]: routed (bf16), shared (bf16, ungated) and the shared-gate logit [T] of layer L (or the MTP layer if L == n_layers).
+  void moe(int L, const std::vector<uint16_t>& x, int T, std::vector<uint16_t>& routed, std::vector<uint16_t>& shared, std::vector<uint16_t>& gl);
+  // MXFP8 / BF16 projection of layer L by name: gdn.out, gdn.qkv, gdn.z, attn.q/k/v/o (act-quantised when MXFP8)
+  std::vector<uint16_t> linear(int L, const std::string& which, const std::vector<uint16_t>& x, int T);
+  // Full forward over new tokens ids at position `start` (<0: continue); returns final-mixer rows [T,H] and the pre-mixer state [T,4H].
+  void forward(const std::vector<int64_t>& ids, int start, std::vector<uint16_t>& hidden, std::vector<uint16_t>& X4);
+  std::vector<uint16_t> logits(const std::vector<uint16_t>& hidden, int R);  // [R,V] bf16
+  std::vector<int64_t> argmax_logits(const std::vector<uint16_t>& hidden, int R);
+  // MTP drafter step as in the image: ids [T] next tokens, X4 [T,4H] the pre-mixer state of the previous step, pos0 first position.
+  void mtp_forward(const std::vector<int64_t>& ids, const std::vector<uint16_t>& X4, int pos0, std::vector<uint16_t>& sample, std::vector<uint16_t>& X2);
+  // NVFP4 activation quantiser probe (same kernel the experts use): x [R,K] bf16 -> packed codes [R,K/2] and e4m3 scale bytes [R,K/16]
+  void quant_probe(const std::vector<uint16_t>& x, int R, int K, float gs, std::vector<uint8_t>& codes, std::vector<uint8_t>& sc);
+  void gdn_state(int L, std::vector<uint16_t>& conv_hist, std::vector<float>& S);
+  float ple_scale() const { return w_.ple.scale; }
+
+  // ---- Q3 fast T = 1 decode (decode_fast.cpp). Shares the weights, the GDN / PLE state and the KV caches with the reference path;
+  // the compressed indexer keys are a fast-path cache (rebuilt by fast_begin). The reference path stays the comparison oracle.
+  void fast_begin(bool pdl);  // allocate on first use; (re)build the compressed keys and the device counters from the host state
+  // One decode step on token `tok` at position pos(); returns the greedy next token (argmax of the bf16 logits, ties to the lowest id).
+  int64_t fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits);
+  std::vector<int64_t> fast_generate(int64_t tok, int n, bool graph);  // n steps with device-side token feedback
+  std::vector<double> fast_time(int steps, bool graph);                // per-step GPU ms (events), device feedback
+  void fast_synth(int n, uint32_t seed);  // synthetic KV / raw indexer keys for positions [0, n) and pos = n (speed measurements)
+  // One layer on a host state X [4H] (bf16 bits) at position pos() with token `tok` as the current token (PLE at layer 1), taps on if set.
+  // `ov` (test seam): stage-boundary overrides {attn_hc.block_input, attn_hc.inj_logits, mlp_hc.state_in, mlp_hc.block_input, mlp_hc.inj_logits}
+  // replace the fast values by the reference's after they were tapped, so each stage is compared from bit-identical inputs.
+  std::vector<uint16_t> fast_layer(int L, const std::vector<uint16_t>& X, int64_t tok,
+                                   const std::map<std::string, std::vector<uint16_t>>& ov = {});
+  void snapshot();            // GDN / PLE state, position and KV lengths
+  void restore(int L = -1);   // all (-1) or the state one layer owns
+  std::map<std::string, double> fast_kbench(const std::string& which, int iters, int pos);
+  void set_pdl(bool v);
+  void set_gdn_fast_rec(bool v) { gdn_fast_rec_ = v; }  // reference layer path with the new (Q3) GDN recurrence kernel
+  // ================================================================================================================
+  // Q4 fast chunked prefill (csrc/engine_q4m/pf_q4m_driver.cpp, kernels pf_q4m_*.cu). Self-contained section: new members only.
+  // The state it reads and writes is the Q2 engine state (GDN hist / S [h][k][v], KV caches kc / vc / raw, PLE history, pos_), so decode
+  // (Q2 reference path or the Q3 fast decode) continues from it.
+  // ================================================================================================================
+  struct PfOpts {
+    int gdn_prec = 1;     // chunked GDN: 1 = hi + lo bf16 operands, 0 = single bf16 pass
+    int moe_bm = 0;       // routed-expert CTA row tile: 0 auto, 64 / 96 / 128
+    int sel_min_nb = 513;  // with the long-context workspace (max_seq > 16384): rows with at least this many blocks use the tiled select
+    bool profile = false;  // per-scope GPU times (pf_profile)
+    bool attn_psplit = false;  // investigation (Q4-LC): attention P as hi + lo bf16 in the PV product
+    uint64_t slow_mask = 0;  // investigation (Q4-LC): bit L set = layer L of prefill() runs on the Q2 reference path (layer_dev), the rest on the fast kernels
+    int tail_rows = 0;     // > 0: keep the last rows of every layer output state of the latest chunk (pf_tail), for long-context comparisons
+  };
+  void pf_configure(const PfOpts& o);
+  // Chunked fast prefill of `ids` at position `start` (< 0: continue). Returns the last `tail` rows of the final-mixer output [tail, H]
+  // and of the pre-mixer state [tail, 4H] (tail <= the size of the last chunk). Chunks of `chunk` rows (multiple of 64 for bitwise
+  // chunk invariance; <= 0: 8192).
+  void prefill(const std::vector<int64_t>& ids, int start, int chunk, int tail, std::vector<uint16_t>& hidden, std::vector<uint16_t>& X4);
+  // One layer on the fast kernels, teacher-forced like layer() (same taps).
+  std::vector<uint16_t> layer_fast(int L, const std::vector<uint16_t>& X, const std::vector<int64_t>& ids, int pos0);
+  // MoE block on the fast kernels (like moe()).
+  void moe_fast(int L, const std::vector<uint16_t>& x, int T, std::vector<uint16_t>& routed, std::vector<uint16_t>& shared, std::vector<uint16_t>& gl);
+  std::map<int, std::vector<uint16_t>> pf_tail();  // layer -> [rows][4H] bf16 post-layer state of the last tail_rows rows (rows <= chunk)
+  std::map<std::string, double> pf_profile();  // scope -> GPU ms accumulated since the last call (cleared)
+
+  // ================================================================================================================
+  // Q5 MTP speculative decoding (csrc/engine_q4m/spec.cpp, spec_*.cu). Self-contained section: new members only.
+  // Greedy and exact-sampling cycles: verify T = 2..8 rows (bitwise the T = 1 fast step per row) + BF16 MTP drafter, one host sync per cycle.
+  // State is shared with the Q2 / Q3 / Q4 paths; spec_end() writes the committed state back (position, GDN parity, PLE context).
+  // ================================================================================================================
+  struct SamplingParams {
+    float temperature = 0.f, top_p = 1.f, min_p = 0.f, repetition_penalty = 1.f, presence_penalty = 0.f, frequency_penalty = 0.f;
+    int top_k = 0;
+    uint64_t seed = 0;
+  };
+  struct SpecOpts {
+    SamplingParams sp;       // used when `sample` is set (temperature > 0, or temperature 0 with penalties)
+    int k = 3;               // drafts per cycle (1..7); <= 0: adaptive (auto-K from the cost table and the measured acceptance)
+    float tau = 0.f;         // gating threshold on the prefix confidence of the drafts: > 0 fixed, 0 off, < 0 auto (cost model)
+    bool graph = true;       // CUDA graphs (verify per T, one chain step)
+    bool pdl = true;
+    int max_new = 256;       // generation limit (tokens, the prefill token included)
+    std::vector<int32_t> stop;
+    int chunk = 1024;        // prefill chunk (also the drafter prefill chunk)
+    int draft_vocab = 65536; // > 0: the drafter scores only the first N lm_head rows (a draft-vocabulary subset: BPE ids are roughly frequency ordered; the verify is exact either way); 0 = all rows
+    bool sample = false;     // exact rejection sampling (SpecSampling) instead of greedy acceptance
+    // Q7 serving (csrc/engine_q4m/session.cpp). resume > 0: the state was restored (restore()) to a snapshot taken at position `resume` of the same
+    // prompt (a multiple of the prefill chunk): spec_begin skips the reset and prefills only prompt[resume..). snap_at > 0 (multiple of the chunk,
+    // > resume, < prompt size): snapshot() is taken when the prefill reaches that position. cancel: polled between prefill chunks (SpecCancelled).
+    int resume = 0;
+    int snap_at = 0;
+    const std::atomic<bool>* cancel = nullptr;
+    // Q8 multi-entry prefix cache (session.cpp). pre_write(a, b): called before the rows [a, b) of the KV caches (main layers and the drafter) are written by a
+    // prefill chunk. on_boundary(c0): called at the top of every prefill chunk after `resume` (the state is that of a cold run's prefill at row c0).
+    std::function<void(int, int)> pre_write;
+    std::function<void(int)> on_boundary;
+  };
+  struct SpecCancelled : std::runtime_error {
+    SpecCancelled() : std::runtime_error("cancelled") {}
+  };
+  bool spec_snap_taken() const { return snap_taken_; }  // snapshot() taken by the latest spec_begin (at its snap_at)
+  struct MemInfo {
+    size_t free_b = 0, total_b = 0, mem_available = 0;
+  };
+  MemInfo mem_info();
+  void mem_guard(size_t extra_bytes);  // throws unless MemAvailable >= 4 GiB + extra_bytes
+  int max_seq() const { return cfg_.max_seq; }
+  bool kv_fp8() const { return kv_fp8_; }
+  // Prefill the prompt (Q4 fast chunked prefill + MTP prefill), take the first token (argmax of the reference lm_head, as the Q3 baseline
+  // does) and produce the first drafts. Returns that token. spec_done() is true if it already stops the generation.
+  int32_t spec_begin(const std::vector<int64_t>& prompt, const SpecOpts& o);
+  // One cycle: verify the pending token + drafts, accept, commit, drafter catch-up and the chain of drafts for the next cycle.
+  // Returns the emitted tokens (>= 1).
+  std::vector<int32_t> spec_cycle();
+  bool spec_done() const;
+  // Writes the committed state back into the engine (position, PLE context, GDN state) so fast_step / reference paths continue from it.
+  // Returns the pending token (generated, not yet consumed).
+  int32_t spec_end();
+  // Generates until max_new tokens or a stop token: the tokens emitted (prefill token first).
+  std::vector<int32_t> spec_generate(const std::vector<int64_t>& prompt, const SpecOpts& o);
+  std::map<std::string, double> spec_stats();  // cycles, tokens, histogram, per-position acceptance, timings (ms)
+  std::map<std::string, double> spec_profile(int T, int iters, bool chain);  // per-stage GPU ms of a verify pass (T rows) / a chain step (needs spec_begin)
+  // Test seams -----------------------------------------------------------------------------------------------------------------
+  // Verify rows on `toks` (toks[0] = the pending token at pos(), the rest the drafts) from the current engine state. force_c > 0 forces the
+  // committed rows. Fills logits [T][V] (bf16 bits), the argmax tokens, the committed count and the pre-mixer state rows [T][4H]. The state
+  // afterwards is the committed one (spec_end() writes it back).
+  void spec_test_verify(const std::vector<int32_t>& toks, int force_c, bool graph, bool pdl, std::vector<uint16_t>& logits,
+                        std::vector<int32_t>& argmax, int& committed, std::vector<uint16_t>& x4);
+  // Drafter step seam: MTP rows on (ids, X4 rows) at MTP position pos0 through the fast kernels; returns the sample hidden rows [T][H], states [T][4H].
+  void spec_test_mtp(const std::vector<int32_t>& ids, const std::vector<uint16_t>& X4, int pos0, std::vector<uint16_t>& sample, std::vector<uint16_t>& X2);
+  // Sampler (Phase 6d port): parameters + counts + prompt bitmap; one token from a logits row (the non-speculative sampled step: the same sampler and the
+  // same Philox index as the verify rows, pos = the position of the token that was just consumed); counts of the generated tokens.
+  void samp_setup(const SamplingParams& sp, const std::vector<int64_t>& prompt);
+  int32_t samp_token(const std::vector<uint16_t>& logits, int pos);
+  std::vector<int32_t> samp_counts();
+  void set_vocab_valid(int v);
+  int vocab_valid() const { return vocab_valid_; }
+  void spec_sampler_test(const SamplingParams& sp, const uint16_t* logits, int R, const int32_t* counts, const uint32_t* pbits, const int32_t* vtok, int pos,
+                         std::vector<float>& p, std::vector<float>& pacc, std::vector<int32_t>& res, std::vector<int32_t>& full, int flags);
+  void spec_sampler_draws(const SamplingParams& sp, const uint16_t* row, int x, int n, std::vector<float>& pa, std::vector<int32_t>& rr,
+                          std::vector<int32_t>& ff);
+  void spec_accept_seam(const float* p, const int32_t* d, int L, int V, int K, int n_trials, uint64_t seed, std::vector<uint64_t>& h1, std::vector<uint64_t>& h2,
+                        std::vector<uint64_t>& hc);
+
+  // ================================================================================================================
+  // Q8 fast drafter (MTP) prefill (csrc/engine_q4m/pf_q4m_mtp.cpp, pf_q4m_mtp.cu). Self-contained section: new members only.
+  // spec_begin runs the drafter's prefill per main prefill chunk on the fast kernels (K / V / indexer state of the MTP layer straight from the device
+  // resident pre-mixer state); false = the reference mtp_forward in chunks (the Q5 path, kept as the oracle).
+  // ================================================================================================================
+  void set_mtp_prefill_fast(bool v) { mtp_pf_fast_ = v; }
+  bool mtp_prefill_fast() const { return mtp_pf_fast_; }
+  // Timings of the latest spec_begin: rows, chunks, fast (0 / 1), ms_mtp_gpu (fast path, events), ms_mtp_host (reference path, host wall), ms_main_host.
+  std::map<std::string, double> mtp_pf_info();
+  // Test seams: rows [0, n) of the MTP layer state (0 = K, 1 = V, 2 = raw indexer key; bf16 bits, e4m3 bytes widened when the KV is fp8) and the
+  // sample hidden [H] of the drafter's last prompt row (the one the first draft is taken from) of the latest spec_begin.
+  std::vector<uint16_t> mtp_state_rows(int which, int n);
+  std::vector<uint16_t> mtp_last_sample();
+
+ private:
+  struct Arena {
+    DeviceBuffer buf;
+    size_t off = 0;
+    void* get(size_t bytes);
+  };
+  struct HcOut {
+    bf16 *xn = nullptr, *low = nullptr, *blk = nullptr, *inj = nullptr;
+  };
+  struct MoeOut {
+    bf16 *routed = nullptr, *shared = nullptr, *gl = nullptr;
+  };
+  struct AttnCache {
+    DeviceBuffer kc, vc, raw;
+    int len = 0;
+  };
+  struct GdnState {
+    DeviceBuffer hist, S;
+  };
+  template <class T>
+  T* A(size_t n) {
+    return static_cast<T*>(arena_.get(n * sizeof(T)));
+  }
+  void tap(const std::string& name, const void* d, const char* dtype, std::vector<int64_t> shape);
+  void tap_kv(const std::string& name, const bf16* key, const bf16* value, int T);
+  HcOut hc_mix(const HcW& w, const bf16* X, int T, bool inject, const std::string& pfx);
+  bf16* gdn(int L, const LayerW& lw, const bf16* x, int T, const std::string& pfx);
+  bf16* qsa(int L, const LayerW& lw, bool mtp, const bf16* x, int T, int pos0, const std::string& pfx);
+  MoeOut moe_dev(const LayerW& lw, bool mtp, const bf16* x, int T, const std::string& pfx);
+  void ple(bf16* X, int T, const std::vector<int64_t>& ids);
+  void layer_dev(int L, bf16* X, int T, const std::vector<int64_t>& ids, int pos0);
+  bf16* mixer_out(const HcW& hc, const bf16* X, int T, const std::string& pfx);
+  struct FastCtx;
+  std::shared_ptr<FastCtx> fast_;
+  void fast_alloc();
+  void fast_launch_ple(bf16* X);
+  void fast_launch_layer(int L, bf16* Xin, bf16* Xout);
+  void fast_launch_step();
+  void ftap(const std::string& name, const void* d, const char* dtype, std::vector<int64_t> shape);
+  const LayerW& lw_of(int L) const { return L == c_.n_layers ? w_.mtp.layer : w_.layers.at(L); }
+
+  ModelConfig c_;
+  EngineConfig cfg_;
+  EngineWeights w_;
+  LoadReport rep_;
+  Arena arena_;
+  bool tap_ = false, kv_fp8_ = false;
+  int moe_mode_ = 0;
+  bool gdn_fast_rec_ = false;
+  int pos_ = 0;
+  std::map<std::string, HostTensor> taps_;
+  std::map<int, AttnCache> kv_;   // by layer index (n_layers = MTP)
+  std::map<int, GdnState> gdn_;
+  std::map<int, std::vector<float>> ws2_;  // per layer: [256][3] weight_scale_2 (host copy)
+  DeviceBuffer ple_hist_;                    // bf16 [9][4H]
+  int64_t ple_ctx_[2];
+
+  // ---- Q4 fast prefill private state / helpers (pf_q4m_driver.cpp)
+  struct PfImpl;
+  std::shared_ptr<PfImpl> pf_;
+  PfImpl& pf_ctx(int rows);
+  void pf_hc(const HcW& hc, const bf16* X, int T, bool quant);
+  void pf_gdn(int L, const LayerW& lw, int T, const bf16* X);
+  void pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X);
+  void pf_moe(int L, const LayerW& lw, int T, const bf16* Xm, bf16* Xout);
+  void pf_ple(bf16* X, int T, const std::vector<int64_t>& ids);
+  void pf_layer(int L, bf16* X, int T, int pos0);
+
+  // ---- Q5 speculative decoding private state / helpers (spec.cpp)
+  struct SpecCtx;
+  std::shared_ptr<SpecCtx> spec_;
+  bool snap_taken_ = false;
+  int vocab_valid_ = 248320;  // ids >= vocab_valid_ are never sampled
+  void spec_alloc();
+  void spec_launch_verify(int T);
+  void spec_launch_chain(int = 0);
+  void spec_launch_mtp_rows(int T, const bf16* hid, const FastCtl* ctl, bf16* Xout, const int32_t* act);
+  void spec_launch_ple_rows(int T, bf16* X);
+  void spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, const FastCtl* ctl, bool mtp, const int32_t* act);
+  void spec_run_graph(int key, bool graph, void (Engine::*launch)(int), int arg);
+
+  // ---- Q8 fast drafter prefill private state / helpers (pf_q4m_mtp.cpp)
+  struct MtpPf;
+  std::shared_ptr<MtpPf> mpf_;
+  bool mtp_pf_fast_ = true;
+  struct PfHandle {
+    const bf16* X;      // pre-mixer state [rows of the latest prefill chunk][4H]
+    const float* rope;  // f32 [max_seq][64]
+  };
+  PfHandle pf_handle();  // pf_q4m_driver.cpp
+  void mtp_pf_chunk(const int64_t* next_ids, int m, int pos0);
+  void mtp_pf_begin_stats();
+  void mtp_pf_note(double ms_main, double ms_mtp_host, bool fast);
+  void mtp_pf_set_sample(const std::vector<uint16_t>& smp);
+ public:
+  // ================================================================================================================
+  // Q8 multi-entry prefix cache (csrc/engine_q4m/state_snap_q4m.cpp). Self-contained section: new members only.
+  // A light snapshot holds the recurrent state of a prefill chunk boundary (GDN conv history + state of the 30 linear layers, PLE history, position, PLE
+  // context); the KV rows [0, pos) of the 10 attention layers and of the MTP drafter stay in the live caches and are referenced by 64-row pages
+  // (the Runner versions them, copies a page out before another request overwrites it, and back before a restore).
+  // ================================================================================================================
+  static constexpr int kPageRows = 64;
+  struct LightSnap {
+    DeviceBuffer rec;  // [per GDN layer: hist, S][PLE history]
+    int pos = 0;
+    int64_t ple_ctx[2] = {0, 0};
+    size_t bytes = 0;
+  };
+  size_t snap_light_bytes() const;
+  size_t page_bytes() const;  // bytes of one page over every attention entry (kc, vc, raw; the MTP drafter included)
+  void snap_save_light(LightSnap& s);
+  void snap_load_light(const LightSnap& s);  // state + position + KV lengths (main layers and drafter = s.pos)
+  // Copies n pages p0.. of every KV tensor out of (out = true) or into the live caches. buf is laid out [tensor][cap pages][page bytes]; `off` = first slot.
+  void pages_xfer(bool out, int p0, int n, void* buf, int cap, int off);
+  // Position-weighted checksums of KV rows [0, rows): d[0] main layers, d[1] drafter; of the recurrent state: d[2] GDN, d[3] PLE history.
+  void state_digest(int rows, uint64_t d[4]);
+  uint64_t rows_hash(int rows);  // d[0] + d[1] mixed: a debug check of restored pages
+  void pf_ck_reset();            // the prefill's compressed-key cache is rebuilt from the raw keys at the next chunk (after a restore)
+};
+
+}  // namespace q4m

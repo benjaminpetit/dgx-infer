@@ -1,0 +1,35 @@
+# Qwen4-35B-A3B-NVFP4 (local-inference-lab, model_type qwen4_moe) deployment, docs/qwen4_plan.md 5.5 (phase Q6).
+# Same service name (dgxi), container name (dgxi) and port as docker/compose.yml, so exactly one model runs at a time. Switching:
+#   docker compose -f docker/compose.yml down        then   docker compose -f docker/compose.q4m.yml up -d --build
+#   docker compose -f docker/compose.q4m.yml down    then   docker compose -f docker/compose.yml up -d
+# The image is dgxi:q4m (docker/Dockerfile.server.q4m: both engine modules, CMake DGXI_Q4M=ON); dgxi:latest of the other file is
+# not touched. The server reads config.json model_type of the mounted directory and loads _dgxi_q4m (server/model_select.py);
+# the served model name defaults to Qwen4-35B-A3B. Tokenizer: tokenizer-compat/tokenizer.json of the model directory (no tiktoken or
+# trust_remote_code at runtime); chat protocol: the checkpoint's segment encoder, ported (server/template_q4m.py).
+# Options as in compose.yml: DGXI_API_KEY, DGXI_MODEL_DIR (default ${HOME}/models/qwen4-35b-a3b-nvfp4-lil), DGXI_PORT, DGXI_BIND.
+# Q7 (docs/qwen4_results.md "Q7 serving"): 131072 tokens of context (the longest prefill measured in Q4 is 128K; the model has 1M positions), bf16 k / v
+# cache (the FP8 band has a near miss), no PLE n-gram options (--ngram-table is rejected for this model: the table is resident). Generation = Q4 fast
+# prefill + Q5 speculative decoding (auto-K); the multi-entry prefix cache (Q8) serves follow-up turns, its budget defaults to the memory left after the 4 GiB
+# reserve (--cache-gib N sets it, --cache-gib 0 / --no-cache turns the cache off).
+# Take the old service down first (same container name, same port): docker compose -f docker/compose.yml down
+services:
+  dgxi:
+    build: {context: .., dockerfile: docker/Dockerfile.server.q4m}
+    image: dgxi:q4m
+    container_name: dgxi
+    restart: unless-stopped
+    ports: ["${DGXI_BIND:-0.0.0.0}:${DGXI_PORT:-8000}:8000"]
+    ipc: host
+    ulimits: {memlock: -1}
+    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil}:/model:ro"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}"]
+    command: ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests",
+              "--max-seq", "131072", "--kv-fmt", "bf16"]
+    deploy: {resources: {reservations: {devices: [{driver: nvidia, count: all, capabilities: [gpu]}]}}}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 600s
+    stop_grace_period: 60s

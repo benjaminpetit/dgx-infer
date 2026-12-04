@@ -1,0 +1,27 @@
+# Server image of Qwen4-35B-A3B (docs/qwen4_plan.md 5.5, phase Q6): _dgxi_q4m (qwen4_moe, CMake option DGXI_Q4M) and the PLE n-gram sidecar
+# builder (ngram_sidecar_q4m) built in the vLLM image and baked in with server/. This is the repository's only image; tag dgxi:q4m.
+#   docker compose -f docker/compose.q4m.yml up -d --build      (from the repo root on the box; stop dgxi first)
+FROM vllm/vllm-openai:v0.34.0-aarch64 AS build
+WORKDIR /src
+# review 3 (q10 L3): the build tools are pinned to the versions the tested builds used (nanobind 3.1.0, cmake 4.5.1; the image itself ships ninja 1.13.2)
+RUN python3 -c "import nanobind" 2>/dev/null || pip install -q nanobind==3.1.0 || pip install -q --break-system-packages nanobind==3.1.0
+RUN set -e; command -v cmake >/dev/null || pip install -q cmake==4.5.1 || pip install -q --break-system-packages cmake==4.5.1; \
+    command -v ninja >/dev/null || pip install -q ninja==1.13.2 || pip install -q --break-system-packages ninja==1.13.2
+COPY CMakeLists.txt ./
+COPY third_party ./third_party
+COPY csrc ./csrc
+RUN cmake -S /src -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDGXI_PYTHON=ON -DDGXI_Q4M=ON \
+      -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" -DPython_EXECUTABLE="$(command -v python3)" \
+      -Dnanobind_DIR="$(python3 -m nanobind --cmake_dir)" \
+    && cmake --build /build -j 8 --target _dgxi_q4m ngram_sidecar_q4m
+
+FROM vllm/vllm-openai:v0.34.0-aarch64
+COPY --from=build /build/_dgxi*.so /opt/dgxi/
+COPY --from=build /build/csrc/engine_q4m/ngram_q4m/ngram_sidecar_q4m /opt/dgxi/ngram_sidecar_q4m
+COPY server /opt/dgxi/server
+ENV PYTHONPATH=/opt/dgxi PYTHONUNBUFFERED=1
+EXPOSE 8000
+# exec form: python3 is PID 1 and gets SIGTERM from `docker stop` (uvicorn shuts down, then the host's shutdown())
+# review 2: the launcher raises the max-seq cap and keeps bf16 K / V
+ENTRYPOINT ["python3", "-m", "server.launch_q4m"]
+CMD ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests"]

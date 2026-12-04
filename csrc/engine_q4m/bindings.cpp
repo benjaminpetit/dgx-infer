@@ -1,0 +1,752 @@
+// nanobind module _dgxi_q4m: Q1 config / load accounting and the Q2 reference Engine. numpy only; bf16 is exchanged as uint16 bit patterns.
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/map.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
+#include <nanobind/stl/vector.h>
+
+#include <cstring>
+#include <memory>
+#include <optional>
+
+#include "engine_q4m/engine.hpp"
+#include "engine_q4m/pf_q4m_ops.hpp"
+#include "engine_q4m/session.hpp"
+#include "engine_q4m/spec.hpp"
+#include "engine_q4m/weights.hpp"
+
+namespace nb = nanobind;
+
+namespace {
+nb::dict config_dict(const std::string& model_dir) {
+  auto m = SafetensorsModel::open(model_dir);
+  q4m::ModelConfig c = q4m::ModelConfig::from_json(m->config());  // throws on any mismatch
+  nb::dict d;
+  d["n_layers"] = c.n_layers;
+  d["H"] = c.H;
+  d["HC4"] = c.HC4;
+  d["lowrank"] = c.lowrank;
+  d["vocab"] = c.vocab;
+  d["gdn_vheads"] = c.gdn_vheads;
+  d["gdn_qkv"] = c.gdn_qkv;
+  d["q_heads"] = c.q_heads;
+  d["n_experts"] = c.n_experts;
+  d["topk"] = c.topk;
+  d["moe_inter"] = c.moe_inter;
+  d["n_attn"] = c.n_attn;
+  d["n_gdn"] = c.n_gdn;
+  d["max_pos"] = c.max_pos;
+  return d;
+}
+
+nb::dict check_load(const std::string& model_dir, std::vector<int> layers, bool ple, bool lm_head, bool mtp, bool experts, bool verify) {
+  q4m::EngineOpts o;
+  o.layers = std::move(layers);
+  o.load_ple = ple;
+  o.load_lm_head = lm_head;
+  o.load_mtp = mtp;
+  o.load_experts = experts;
+  o.verify = verify;
+  cudaStream_t s;
+  CUDA_CHECK(cudaStreamCreate(&s));
+  q4m::EngineWeights w;
+  q4m::LoadReport r;
+  {
+    nb::gil_scoped_release rel;
+    r = q4m::load_engine_weights(model_dir, o, w, s);
+  }
+  cudaStreamDestroy(s);
+  nb::dict d, g;
+  for (auto& [k, v] : r.groups) {
+    nb::dict e;
+    e["tensors"] = v.tensors;
+    e["bytes"] = v.bytes;
+    g[k.c_str()] = e;
+  }
+  d["ok"] = r.ok();
+  d["groups"] = g;
+  d["tensors_loaded"] = r.tensors_loaded;
+  d["bytes_loaded"] = r.bytes_loaded;
+  d["device_bytes"] = r.device_bytes;
+  d["checksum_checked"] = r.checksum_checked;
+  d["missing"] = r.missing;
+  d["unexpected"] = r.unexpected;
+  d["bad_shape"] = r.bad_shape;
+  d["checksum_mismatch"] = r.checksum_mismatch;
+  d["seconds"] = r.seconds;
+  return d;
+}
+}  // namespace
+
+namespace {
+using U16 = nb::ndarray<const uint16_t, nb::c_contig, nb::device::cpu>;
+using I64 = nb::ndarray<const int64_t, nb::c_contig, nb::device::cpu>;
+
+template <class T>
+nb::object make_np(const void* src, std::vector<size_t> shape) {
+  size_t n = 1;
+  for (auto s : shape) n *= s;
+  T* data = new T[n ? n : 1];
+  if (n) std::memcpy(data, src, n * sizeof(T));
+  nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<T*>(p); });
+  return nb::cast(nb::ndarray<nb::numpy, T>(data, shape.size(), shape.data(), owner));
+}
+nb::object to_np(const q4m::HostTensor& h) {
+  std::vector<size_t> sh(h.shape.begin(), h.shape.end());
+  if (h.dtype == "bf16") return make_np<uint16_t>(h.data.data(), sh);
+  if (h.dtype == "f32") return make_np<float>(h.data.data(), sh);
+  if (h.dtype == "i32") return make_np<int32_t>(h.data.data(), sh);
+  if (h.dtype == "i64") return make_np<int64_t>(h.data.data(), sh);
+  if (h.dtype == "u8") return make_np<uint8_t>(h.data.data(), sh);
+  throw std::runtime_error("bad dtype " + h.dtype);
+}
+std::vector<uint16_t> vec16(const U16& a) { return std::vector<uint16_t>(a.data(), a.data() + a.size()); }
+std::vector<int64_t> vec64(const I64& a) { return std::vector<int64_t>(a.data(), a.data() + a.size()); }
+nb::object np16(const std::vector<uint16_t>& v, std::vector<size_t> shape) { return make_np<uint16_t>(v.data(), shape); }
+
+// ---- Q5 helpers (spec.cpp seams)
+using I32 = nb::ndarray<const int32_t, nb::c_contig, nb::device::cpu>;
+using F32 = nb::ndarray<const float, nb::c_contig, nb::device::cpu>;
+q4m::Engine::SamplingParams mk_sp(float temperature, int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed) {
+  q4m::Engine::SamplingParams sp;
+  sp.temperature = temperature;
+  sp.top_k = top_k;
+  sp.top_p = top_p;
+  sp.min_p = min_p;
+  sp.repetition_penalty = rep;
+  sp.presence_penalty = pres;
+  sp.frequency_penalty = freq;
+  sp.seed = seed;
+  return sp;
+}
+q4m::Engine::SpecOpts mk_spec_opts(int k, float tau, bool graph, bool pdl, int max_new, const std::vector<int>& stop, int chunk, float temperature, int top_k,
+                                   float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
+  q4m::Engine::SpecOpts o;
+  o.draft_vocab = draft_vocab;
+  o.k = k;
+  o.tau = tau;
+  o.graph = graph;
+  o.pdl = pdl;
+  o.max_new = max_new;
+  o.stop.assign(stop.begin(), stop.end());
+  o.chunk = chunk;
+  o.sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, seed);
+  o.sample = temperature > 0.f || rep != 1.f || pres != 0.f || freq != 0.f;
+  return o;
+}
+
+struct PyEngine {
+  std::unique_ptr<q4m::Engine> e;
+  PyEngine(const std::string& dir, std::vector<int> layers, bool ple, bool mtp, bool experts, bool lm_head, int max_seq, bool kv_fp8, int moe_mode,
+           int arena_mib) {
+    q4m::EngineConfig c;
+    c.layers = std::move(layers);
+    c.load_ple = ple;
+    c.load_mtp = mtp;
+    c.load_experts = experts;
+    c.load_lm_head = lm_head;
+    c.max_seq = max_seq;
+    c.kv_fp8 = kv_fp8;
+    c.moe_mode = moe_mode;
+    c.arena_mib = (size_t)arena_mib;
+    nb::gil_scoped_release rel;
+    e = std::make_unique<q4m::Engine>(dir, c);
+  }
+};
+}  // namespace
+
+// ---- Q7 serving: ServeEngine (the module's engine for server/engine_q4m.py: load / start / depth / cache_* / mem_info / shutdown)
+namespace {
+struct ServeEngine {
+  std::unique_ptr<q4m::Engine> e;
+  std::unique_ptr<q4m::Runner> runner;  // declared after e: destroyed (thread joined) first
+  int draft_vocab = 65536;
+  explicit ServeEngine(std::unique_ptr<q4m::Engine> x) : e(std::move(x)) {}
+  q4m::Runner& run() {
+    if (!runner) runner = std::make_unique<q4m::Runner>(*e);
+    return *runner;
+  }
+};
+constexpr int kServeMargin = 64;  // rows the engine keeps beyond the served context (spec_begin's 16-row margin, block alignment)
+ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
+  q4m::EngineConfig c;
+  int served = 8192, draft_vocab = 65536;
+  for (auto kv : o) {
+    const std::string k = nb::cast<std::string>(kv.first);
+    if (k == "max_seq") served = nb::cast<int>(kv.second);
+    else if (k == "kv_fmt") c.kv_fp8 = nb::cast<int>(kv.second) != 0;
+    else if (k == "arena_mib") c.arena_mib = (size_t)nb::cast<int>(kv.second);
+    else if (k == "moe_mode") c.moe_mode = nb::cast<int>(kv.second);
+    else if (k == "draft_vocab") draft_vocab = nb::cast<int>(kv.second);
+    else throw std::runtime_error("unknown engine option '" + k + "' (max_seq, kv_fmt, arena_mib, moe_mode, draft_vocab)");
+  }
+  if (served < 128) throw std::runtime_error("max_seq must be >= 128");
+  c.max_seq = served + kServeMargin;
+  std::unique_ptr<q4m::Engine> e;
+  {
+    nb::gil_scoped_release rel;
+    e = std::make_unique<q4m::Engine>(dir, c);
+  }
+  auto* w = new ServeEngine(std::move(e));
+  w->draft_vocab = draft_vocab;
+  return w;
+}
+}  // namespace
+
+NB_MODULE(_dgxi_q4m, m) {
+  m.doc() = "qwen4_moe engine: Q1 config + weights loader accounting, Q2 slow reference Engine";
+  nb::class_<PyEngine>(m, "Engine")
+      .def(nb::init<const std::string&, std::vector<int>, bool, bool, bool, bool, int, bool, int, int>(), nb::arg("model_dir"),
+           nb::arg("layers") = std::vector<int>{}, nb::arg("ple") = true, nb::arg("mtp") = true, nb::arg("experts") = true,
+           nb::arg("lm_head") = true, nb::arg("max_seq") = 8192, nb::arg("kv_fp8") = false, nb::arg("moe_mode") = 0, nb::arg("arena_mib") = 6144)
+      .def("reset", [](PyEngine& p) { p.e->reset(); })
+      .def("mtp_reset", [](PyEngine& p) { p.e->mtp_reset(); })
+      .def("pos", [](PyEngine& p) { return p.e->pos(); })
+      .def("set_tap", [](PyEngine& p, bool v) { p.e->set_tap(v); })
+      .def("set_kv_fp8", [](PyEngine& p, bool v) { p.e->set_kv_fp8(v); })
+      .def("set_moe_mode", [](PyEngine& p, int v) { p.e->set_moe_mode(v); })
+      .def("ple_scale", [](PyEngine& p) { return p.e->ple_scale(); })
+      .def("take_taps", [](PyEngine& p) {
+        nb::dict d;
+        for (auto& kv : p.e->take_taps()) d[kv.first.c_str()] = to_np(kv.second);
+        return d;
+      })
+      .def("layer", [](PyEngine& p, int L, U16 X, I64 ids, int pos0) {
+        std::vector<uint16_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->layer(L, vec16(X), vec64(ids), pos0);
+        }
+        return np16(r, {X.size() / q4m::H4, (size_t)q4m::H4});
+      }, nb::arg("L"), nb::arg("X"), nb::arg("ids"), nb::arg("pos0"))
+      .def("moe", [](PyEngine& p, int L, U16 x) {
+        const int T = (int)(x.size() / q4m::H);
+        std::vector<uint16_t> r, s, g;
+        {
+          nb::gil_scoped_release rel;
+          p.e->moe(L, vec16(x), T, r, s, g);
+        }
+        return nb::make_tuple(np16(r, {(size_t)T, (size_t)q4m::H}), np16(s, {(size_t)T, (size_t)q4m::H}), np16(g, {(size_t)T, 1}));
+      })
+      .def("linear", [](PyEngine& p, int L, const std::string& which, U16 x, int K) {
+        const int T = (int)(x.size() / K);
+        std::vector<uint16_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->linear(L, which, vec16(x), T);
+        }
+        return np16(r, {(size_t)T, r.size() / (size_t)T});
+      })
+      .def("forward", [](PyEngine& p, I64 ids, int start) {
+        std::vector<uint16_t> h, x4;
+        {
+          nb::gil_scoped_release rel;
+          p.e->forward(vec64(ids), start, h, x4);
+        }
+        return nb::make_tuple(np16(h, {ids.size(), (size_t)q4m::H}), np16(x4, {ids.size(), (size_t)q4m::H4}));
+      }, nb::arg("ids"), nb::arg("start") = -1)
+      .def("logits", [](PyEngine& p, U16 h) {
+        const int R = (int)(h.size() / q4m::H);
+        std::vector<uint16_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->logits(vec16(h), R);
+        }
+        return np16(r, {(size_t)R, (size_t)q4m::VOCAB});
+      })
+      .def("argmax_logits", [](PyEngine& p, U16 h) {
+        const int R = (int)(h.size() / q4m::H);
+        std::vector<int64_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->argmax_logits(vec16(h), R);
+        }
+        return make_np<int64_t>(r.data(), {(size_t)R});
+      })
+      .def("mtp_forward", [](PyEngine& p, I64 ids, U16 X4, int pos0) {
+        std::vector<uint16_t> s, x2;
+        {
+          nb::gil_scoped_release rel;
+          p.e->mtp_forward(vec64(ids), vec16(X4), pos0, s, x2);
+        }
+        return nb::make_tuple(np16(s, {ids.size(), (size_t)q4m::H}), np16(x2, {ids.size(), (size_t)q4m::H4}));
+      })
+      .def("gdn_state", [](PyEngine& p, int L) {
+        std::vector<uint16_t> c;
+        std::vector<float> S;
+        p.e->gdn_state(L, c, S);
+        return nb::make_tuple(np16(c, {3, (size_t)q4m::GDN_C}), make_np<float>(S.data(), {32, 128, 128}));
+      })
+      .def("quant_probe", [](PyEngine& p, U16 x, int K, float gs) {
+        const int R = (int)(x.size() / K);
+        std::vector<uint8_t> c, s;
+        p.e->quant_probe(vec16(x), R, K, gs, c, s);
+        return nb::make_tuple(make_np<uint8_t>(c.data(), {(size_t)R, (size_t)K / 2}), make_np<uint8_t>(s.data(), {(size_t)R, (size_t)K / 16}));
+      })
+      .def("fast_begin", [](PyEngine& p, bool pdl) {
+        nb::gil_scoped_release rel;
+        p.e->fast_begin(pdl);
+      }, nb::arg("pdl") = false)
+      .def("set_pdl", [](PyEngine& p, bool v) { p.e->set_pdl(v); })
+      .def("set_gdn_fast_rec", [](PyEngine& p, bool v) { p.e->set_gdn_fast_rec(v); })
+      .def("fast_step", [](PyEngine& p, int64_t tok, bool graph, bool want_logits) {
+        std::vector<uint16_t> lg;
+        int64_t nx;
+        {
+          nb::gil_scoped_release rel;
+          nx = p.e->fast_step(tok, graph, want_logits ? &lg : nullptr);
+        }
+        if (!want_logits) return nb::make_tuple(nx, nb::none());
+        return nb::make_tuple(nx, np16(lg, {(size_t)q4m::VOCAB}));
+      }, nb::arg("tok"), nb::arg("graph") = true, nb::arg("logits") = false)
+      .def("fast_generate", [](PyEngine& p, int64_t tok, int n, bool graph) {
+        std::vector<int64_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->fast_generate(tok, n, graph);
+        }
+        return make_np<int64_t>(r.data(), {r.size()});
+      }, nb::arg("tok"), nb::arg("n"), nb::arg("graph") = true)
+      .def("fast_time", [](PyEngine& p, int steps, bool graph) {
+        std::vector<double> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->fast_time(steps, graph);
+        }
+        return make_np<double>(r.data(), {r.size()});
+      }, nb::arg("steps"), nb::arg("graph") = true)
+      .def("fast_synth", [](PyEngine& p, int n, uint32_t seed) {
+        nb::gil_scoped_release rel;
+        p.e->fast_synth(n, seed);
+      }, nb::arg("n"), nb::arg("seed") = 1)
+      .def("fast_layer", [](PyEngine& p, int L, U16 X, int64_t tok, nb::dict ov) {
+        std::map<std::string, std::vector<uint16_t>> m;
+        for (auto kv : ov) m[nb::cast<std::string>(kv.first)] = vec16(nb::cast<U16>(kv.second));
+        std::vector<uint16_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->fast_layer(L, vec16(X), tok, m);
+        }
+        return np16(r, {1, (size_t)q4m::H4});
+      }, nb::arg("L"), nb::arg("X"), nb::arg("tok"), nb::arg("ov") = nb::dict())
+      .def("snapshot", [](PyEngine& p) {
+        nb::gil_scoped_release rel;
+        p.e->snapshot();
+      })
+      .def("restore", [](PyEngine& p, int L) {
+        nb::gil_scoped_release rel;
+        p.e->restore(L);
+      }, nb::arg("L") = -1)
+      .def("fast_kbench", [](PyEngine& p, const std::string& which, int iters, int pos) {
+        std::map<std::string, double> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->fast_kbench(which, iters, pos);
+        }
+        nb::dict d;
+        for (auto& kv : r) d[kv.first.c_str()] = kv.second;
+        return d;
+      }, nb::arg("which"), nb::arg("iters") = 30, nb::arg("pos") = 0)
+      // ---- Q4 fast chunked prefill (pf_q4m_driver.cpp) ----
+      .def("pf_configure", [](PyEngine& p, int gdn_prec, int moe_bm, int sel_min_nb, bool profile, int tail_rows, uint64_t slow_mask, bool attn_psplit) {
+        q4m::Engine::PfOpts o;
+        o.gdn_prec = gdn_prec;
+        o.moe_bm = moe_bm;
+        o.sel_min_nb = sel_min_nb;
+        o.profile = profile;
+        o.tail_rows = tail_rows;
+        o.slow_mask = slow_mask;
+        o.attn_psplit = attn_psplit;
+        nb::gil_scoped_release rel;
+        p.e->pf_configure(o);
+      }, nb::arg("gdn_prec") = 1, nb::arg("moe_bm") = 0, nb::arg("sel_min_nb") = 513, nb::arg("profile") = false, nb::arg("tail_rows") = 0, nb::arg("slow_mask") = 0, nb::arg("attn_psplit") = false)
+      .def("pf_tail", [](PyEngine& p) {
+        nb::dict d;
+        for (auto& kv : p.e->pf_tail()) d[nb::int_(kv.first)] = np16(kv.second, {kv.second.size() / (size_t)q4m::H4, (size_t)q4m::H4});
+        return d;
+      })
+      .def("prefill", [](PyEngine& p, I64 ids, int start, int chunk, int tail) {
+        std::vector<uint16_t> h, x4;
+        {
+          nb::gil_scoped_release rel;
+          p.e->prefill(vec64(ids), start, chunk, tail, h, x4);
+        }
+        const size_t R = h.size() / q4m::H;
+        return nb::make_tuple(np16(h, {R, (size_t)q4m::H}), np16(x4, {R, (size_t)q4m::H4}));
+      }, nb::arg("ids"), nb::arg("start") = -1, nb::arg("chunk") = 8192, nb::arg("tail") = 1)
+      .def("layer_fast", [](PyEngine& p, int L, U16 X, I64 ids, int pos0) {
+        std::vector<uint16_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->layer_fast(L, vec16(X), vec64(ids), pos0);
+        }
+        return np16(r, {X.size() / q4m::H4, (size_t)q4m::H4});
+      }, nb::arg("L"), nb::arg("X"), nb::arg("ids"), nb::arg("pos0"))
+      .def("moe_fast", [](PyEngine& p, int L, U16 x) {
+        const int T = (int)(x.size() / q4m::H);
+        std::vector<uint16_t> r, s, g;
+        {
+          nb::gil_scoped_release rel;
+          p.e->moe_fast(L, vec16(x), T, r, s, g);
+        }
+        return nb::make_tuple(np16(r, {(size_t)T, (size_t)q4m::H}), np16(s, {(size_t)T, (size_t)q4m::H}), np16(g, {(size_t)T, 1}));
+      })
+      .def("pf_set_combine_staged", [](PyEngine&, bool on) { q4m::pg_set_combine_staged(on); }, nb::arg("on"))
+      .def("pf_profile", [](PyEngine& p) {
+        nb::gil_scoped_release rel;
+        return p.e->pf_profile();
+      })
+      // ---- end Q4 ----
+      // ---- Q5 MTP speculative decoding (spec.cpp) ----
+      .def("spec_begin", [](PyEngine& p, I64 prompt, int k, float tau, bool graph, bool pdl, int max_new, std::vector<int> stop, int chunk, float temperature,
+                            int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
+        auto o = mk_spec_opts(k, tau, graph, pdl, max_new, stop, chunk, temperature, top_k, top_p, min_p, rep, pres, freq, seed, draft_vocab);
+        nb::gil_scoped_release rel;
+        return (int64_t)p.e->spec_begin(vec64(prompt), o);
+      }, nb::arg("prompt"), nb::arg("k") = 3, nb::arg("tau") = 0.f, nb::arg("graph") = true, nb::arg("pdl") = true, nb::arg("max_new") = 256,
+         nb::arg("stop") = std::vector<int>{}, nb::arg("chunk") = 1024, nb::arg("temperature") = 0.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f,
+         nb::arg("min_p") = 0.f, nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f,
+         nb::arg("seed") = (uint64_t)0, nb::arg("draft_vocab") = 65536)
+      .def("spec_cycle", [](PyEngine& p) {
+        std::vector<int32_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->spec_cycle();
+        }
+        return make_np<int32_t>(r.data(), {r.size()});
+      })
+      .def("spec_done", [](PyEngine& p) { return p.e->spec_done(); })
+      .def("spec_end", [](PyEngine& p) {
+        nb::gil_scoped_release rel;
+        return (int64_t)p.e->spec_end();
+      })
+      .def("spec_generate", [](PyEngine& p, I64 prompt, int k, float tau, bool graph, bool pdl, int max_new, std::vector<int> stop, int chunk, float temperature,
+                               int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
+        auto o = mk_spec_opts(k, tau, graph, pdl, max_new, stop, chunk, temperature, top_k, top_p, min_p, rep, pres, freq, seed, draft_vocab);
+        std::vector<int32_t> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->spec_generate(vec64(prompt), o);
+        }
+        return make_np<int32_t>(r.data(), {r.size()});
+      }, nb::arg("prompt"), nb::arg("k") = 3, nb::arg("tau") = 0.f, nb::arg("graph") = true, nb::arg("pdl") = true, nb::arg("max_new") = 256,
+         nb::arg("stop") = std::vector<int>{}, nb::arg("chunk") = 1024, nb::arg("temperature") = 0.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f,
+         nb::arg("min_p") = 0.f, nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f,
+         nb::arg("seed") = (uint64_t)0, nb::arg("draft_vocab") = 65536)
+      .def("spec_stats", [](PyEngine& p) {
+        nb::gil_scoped_release rel;
+        return p.e->spec_stats();
+      })
+      .def("spec_profile", [](PyEngine& p, int T, int iters, bool chain) {
+        nb::gil_scoped_release rel;
+        return p.e->spec_profile(T, iters, chain);
+      }, nb::arg("T") = 4, nb::arg("iters") = 5, nb::arg("chain") = false)
+      .def("spec_test_verify", [](PyEngine& p, std::vector<int> toks, int force_c, bool graph, bool pdl) {
+        std::vector<int32_t> t(toks.begin(), toks.end()), am;
+        std::vector<uint16_t> lg, x4;
+        int c = 0;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_test_verify(t, force_c, graph, pdl, lg, am, c, x4);
+        }
+        const size_t T = t.size();
+        return nb::make_tuple(np16(lg, {T, (size_t)q4m::VOCAB}), make_np<int32_t>(am.data(), {am.size()}), c, np16(x4, {T, (size_t)q4m::H4}));
+      }, nb::arg("toks"), nb::arg("force_c") = 0, nb::arg("graph") = true, nb::arg("pdl") = false)
+      .def("spec_test_mtp", [](PyEngine& p, std::vector<int> ids, U16 X4, int pos0) {
+        std::vector<int32_t> t(ids.begin(), ids.end());
+        std::vector<uint16_t> s, x2;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_test_mtp(t, vec16(X4), pos0, s, x2);
+        }
+        return nb::make_tuple(np16(s, {t.size(), (size_t)q4m::H}), np16(x2, {t.size(), (size_t)q4m::H4}));
+      })
+      // sampler (Phase 6d port) seams
+      .def("samp_setup", [](PyEngine& p, I64 prompt, float temperature, int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed) {
+        q4m::Engine::SamplingParams sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, seed);
+        nb::gil_scoped_release rel;
+        p.e->samp_setup(sp, vec64(prompt));
+      }, nb::arg("prompt"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f,
+         nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0)
+      .def("samp_token", [](PyEngine& p, U16 logits, int pos) {
+        nb::gil_scoped_release rel;
+        return (int64_t)p.e->samp_token(vec16(logits), pos);
+      })
+      .def("samp_counts", [](PyEngine& p) {
+        std::vector<int32_t> c = p.e->samp_counts();
+        return make_np<int32_t>(c.data(), {c.size()});
+      })
+      .def("set_vocab_valid", [](PyEngine& p, int v) { p.e->set_vocab_valid(v); })
+      .def("vocab_valid", [](PyEngine& p) { return p.e->vocab_valid(); })
+      .def("sampler_fast_stats", [](PyEngine&, bool reset) {
+        unsigned long long o[8];
+        q4m::sample_fast_stats(o, reset);
+        std::vector<uint64_t> v(o, o + 8);
+        return make_np<uint64_t>(v.data(), {(size_t)8});
+      }, nb::arg("reset") = true)
+      .def("sampler_test", [](PyEngine& p, U16 logits, I32 counts, I32 pbits, I32 vtok, int pos, float temperature, int top_k, float top_p, float min_p, float rep,
+                              float pres, float freq, uint64_t seed, int flags) {
+        const int R = (int)logits.shape(0), V = q4m::VOCAB;
+        if ((int)logits.shape(1) != V || (int)counts.size() != V || (int)vtok.size() != R)
+          throw std::runtime_error("sampler_test: logits [R][V], counts [V], vtok [R]");
+        q4m::Engine::SamplingParams sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, seed);
+        std::vector<float> pp, pacc;
+        std::vector<int32_t> res, full;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_sampler_test(sp, logits.data(), R, counts.data(), reinterpret_cast<const uint32_t*>(pbits.data()), vtok.data(), pos, pp, pacc, res, full,
+                                 flags);
+        }
+        nb::dict d;
+        d["p"] = make_np<float>(pp.data(), {(size_t)R, (size_t)V});
+        d["pacc"] = make_np<float>(pacc.data(), {pacc.size()});
+        d["res"] = make_np<int32_t>(res.data(), {res.size()});
+        d["full"] = make_np<int32_t>(full.data(), {full.size()});
+        return d;
+      }, nb::arg("logits"), nb::arg("counts"), nb::arg("pbits"), nb::arg("vtok"), nb::arg("pos"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0,
+         nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f,
+         nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0, nb::arg("flags") = 0)
+      .def("sampler_draws", [](PyEngine& p, U16 row, int x, int n, float temperature, int top_k, float top_p, float min_p, float rep, float pres, float freq,
+                               uint64_t seed) {
+        if ((int)row.size() != q4m::VOCAB) throw std::runtime_error("sampler_draws: row [V]");
+        q4m::Engine::SamplingParams sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, seed);
+        std::vector<float> pa;
+        std::vector<int32_t> rr, ff;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_sampler_draws(sp, row.data(), x, n, pa, rr, ff);
+        }
+        nb::dict d;
+        d["pacc"] = make_np<float>(pa.data(), {(size_t)n});
+        d["res"] = make_np<int32_t>(rr.data(), {(size_t)n});
+        d["full"] = make_np<int32_t>(ff.data(), {(size_t)n});
+        return d;
+      }, nb::arg("row"), nb::arg("x"), nb::arg("n"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f,
+         nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0)
+      .def("spec_accept_test", [](PyEngine& p, F32 pr, I32 d, int K, int n_trials, uint64_t seed) {
+        const int V = (int)pr.shape(1), L = (int)pr.shape(0);
+        if (K < 1 || K > 7 || L < K + 2 || (int)d.size() < K + 2) throw std::runtime_error("spec_accept_test: p [K+2][V], d [K+2]");
+        std::vector<uint64_t> h1, h2, hc;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_accept_seam(pr.data(), d.data(), L, V, K, n_trials, seed, h1, h2, hc);
+        }
+        nb::dict r;
+        r["h1"] = make_np<uint64_t>(h1.data(), {(size_t)V});
+        r["h2"] = make_np<uint64_t>(h2.data(), {(size_t)V, (size_t)V});
+        r["hc"] = make_np<uint64_t>(hc.data(), {(size_t)(K + 1)});
+        return r;
+      }, nb::arg("p"), nb::arg("d"), nb::arg("K"), nb::arg("n_trials"), nb::arg("seed") = (uint64_t)1)
+      // ---- end Q5 ----
+      // ---- Q8 fast drafter prefill (pf_q4m_mtp.cpp) ----
+      .def("set_mtp_prefill_fast", [](PyEngine& p, bool on) { p.e->set_mtp_prefill_fast(on); }, nb::arg("on"))
+      .def("mtp_prefill_fast", [](PyEngine& p) { return p.e->mtp_prefill_fast(); })
+      .def("mtp_pf_info", [](PyEngine& p) {
+        nb::gil_scoped_release rel;
+        return p.e->mtp_pf_info();
+      })
+      .def("mtp_state_rows", [](PyEngine& p, int which, int n) {
+        std::vector<uint16_t> v;
+        {
+          nb::gil_scoped_release rel;
+          v = p.e->mtp_state_rows(which, n);
+        }
+        return np16(v, {(size_t)n, (size_t)(which == 2 ? 128 : 512)});
+      }, nb::arg("which"), nb::arg("n"))
+      .def("mtp_last_sample", [](PyEngine& p) {
+        std::vector<uint16_t> v = p.e->mtp_last_sample();
+        return np16(v, {v.size()});
+      })
+      // ---- end Q8 ----
+      .def("load_ok", [](PyEngine& p) { return p.e->load_report().ok(); });
+  // ---- Q7 serving (session.cpp) ----
+  nb::class_<q4m::Session>(m, "Session")
+      .def("poll", [](q4m::Session& s, int timeout_ms) {
+        std::vector<int32_t> out;
+        int st;
+        {
+          nb::gil_scoped_release rel;
+          st = s.poll(out, timeout_ms);
+        }
+        return nb::make_tuple(out, st);
+      }, nb::arg("timeout_ms") = 50)
+      .def("cancel", [](q4m::Session& s) { s.cancel(); })
+      .def("logprobs", [](q4m::Session& s, int start) {  // (lp [n], top_ids [n][N], top_lps [n][N]) of tokens [start, ...); N = logprobs
+        std::vector<float> lp, vals;
+        std::vector<int32_t> ids;
+        const int n = s.logprobs(start, lp, ids, vals);
+        const int N = std::max(0, s.logprobs_n());
+        nb::list tl, il, vl;
+        for (int i = 0; i < n; ++i) {
+          tl.append(lp[i]);
+          nb::list a, c;
+          for (int k = 0; k < N; ++k) {
+            a.append(ids[(size_t)i * N + k]);
+            c.append(vals[(size_t)i * N + k]);
+          }
+          il.append(a);
+          vl.append(c);
+        }
+        return nb::make_tuple(tl, il, vl);
+      }, nb::arg("start") = 0)
+      .def_prop_ro("finish_reason", [](q4m::Session& s) { return s.finish_reason(); })
+      .def_prop_ro("error", [](q4m::Session& s) { return s.error(); })
+      .def("stats", [](q4m::Session& s) {
+        const q4m::SessStats st = s.stats();
+        nb::dict d;
+        d["prompt_tokens"] = st.prompt_tokens;
+        d["completion_tokens"] = st.completion_tokens;
+        d["cached_tokens"] = st.cached_tokens;
+        d["cache_src"] = st.cache_src;
+        d["cache_light"] = st.cache_src == 2 ? 1 : 0;  // Q8: every snapshot is light (the server log shows restored= / cow=)
+        d["restore_ms"] = st.restore_ms;
+        d["cache_save_ms"] = st.cache_save_ms;
+        // ---- Q8 (multi-entry prefix cache)
+        d["restore_bytes"] = st.restore_bytes;
+        d["cow_bytes"] = st.cow_bytes;
+        d["snaps"] = st.snaps;
+        d["ckpts"] = st.ckpts;
+        if (st.has_digest) {
+          nb::list dg;
+          for (int i = 0; i < 4; ++i) dg.append(st.digest[i]);
+          d["digest"] = dg;
+        }
+        // ---- end Q8
+        d["queue_ms"] = st.queue_ms;
+        d["ttft_ms"] = st.ttft_ms;
+        d["decode_ms"] = st.decode_ms;
+        d["prefill_ms"] = st.prefill_ms;
+        d["cycles"] = st.cycles;
+        d["emitted"] = st.emitted;
+        nb::list hist, acc, tries;
+        for (int i = 0; i < 9; ++i) hist.append(st.hist[i]);
+        for (int i = 0; i < 8; ++i) {
+          acc.append(st.acc[i]);
+          tries.append(st.tries[i]);
+        }
+        d["hist"] = hist;
+        d["acc"] = acc;
+        d["tries"] = tries;
+        return d;
+      });
+  nb::class_<ServeEngine>(m, "ServeEngine")
+      .def_static("load", &serve_load, nb::arg("model_dir"), nb::arg("opts") = nb::dict(), nb::rv_policy::take_ownership)
+      .def("start", [](ServeEngine& w, I32 t, int max_new, std::vector<int32_t> stop, bool spec, int spec_k, std::optional<bool> graph, float temperature,
+                       int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, bool use_cache, std::vector<int> snap_at,
+                       int logprobs, bool digest) {
+        (void)spec;
+        q4m::GenRequest r;
+        r.snap_at = std::move(snap_at);  // Q8: floored to the chunk grid by the Runner
+        r.digest = digest;
+        r.logprobs = logprobs;
+        r.prompt.assign(t.data(), t.data() + t.size());
+        r.max_new = max_new;
+        r.stop = std::move(stop);
+        r.sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, seed);
+        r.spec_k = spec_k;
+        r.graph = graph ? *graph : true;
+        r.use_cache = use_cache;
+        r.draft_vocab = w.draft_vocab;
+        return w.run().submit(std::move(r));
+      }, nb::arg("tokens"), nb::arg("max_new"), nb::arg("stop") = std::vector<int32_t>{}, nb::arg("spec") = true, nb::arg("spec_k") = -1,
+         nb::arg("graph") = nb::none(), nb::arg("temperature") = 0.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f,
+         nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0,
+         nb::arg("use_cache") = true, nb::arg("snap_at") = std::vector<int>{}, nb::arg("logprobs") = -1, nb::arg("digest") = false)
+      .def("depth", [](ServeEngine& w) { return w.runner ? w.runner->depth() : 0; })
+      .def("cache_stats", [](ServeEngine& w) {  // Q8: /dgxi/cache
+        const q4m::CacheStats c = w.run().cache_stats();
+        nb::dict d;
+        d["entries"] = c.entries;
+        d["ckpt_len"] = c.longest;  // rows of the longest entry (the Q7 key)
+        d["longest"] = c.longest;
+        d["protected"] = c.protected_n;
+        d["bytes"] = c.bytes;
+        d["entry_bytes"] = c.entry_bytes;
+        d["store_bytes"] = c.store_bytes;
+        d["budget"] = c.budget;
+        d["page_bytes"] = c.page_bytes;
+        d["snap_bytes"] = c.snap_bytes;
+        d["hits"] = c.hits;
+        d["misses"] = c.misses;
+        d["saves"] = c.saves;
+        d["rows_saved"] = c.rows_saved;
+        d["evictions"] = c.evictions;
+        d["invalidated"] = c.invalidated;
+        d["protect_drops"] = c.protect_drops;
+        d["skipped"] = c.skipped;
+        d["checkpoints"] = c.checkpoints;
+        d["verify_ok"] = c.verify_ok;
+        d["verify_fail"] = c.verify_fail;
+        d["cow_pages"] = c.cow_pages;
+        d["cow_bytes"] = c.cow_bytes;
+        d["restore_pages"] = c.restore_pages;
+        d["restore_bytes"] = c.restore_bytes;
+        nb::list li;
+        for (const auto& e : c.list) {
+          nb::dict x;
+          x["rows"] = e.rows;
+          x["bytes"] = e.bytes;
+          x["prio"] = e.prio;
+          x["leaf"] = e.leaf;
+          x["protected"] = e.prot;
+          x["live"] = e.live;
+          x["hits"] = e.hits;
+          x["age_s"] = e.age_s;
+          li.append(x);
+        }
+        d["list"] = li;
+        return d;
+      })
+      .def("set_cache_protect", [](ServeEngine& w, int n) { w.run().set_cache_protect(std::max(0, n)); }, nb::arg("n"))
+      .def("set_cache_ckpt", [](ServeEngine& w, int rows) { w.run().set_cache_ckpt(std::max(0, rows)); }, nb::arg("rows"))
+      .def("set_cache_verify", [](ServeEngine& w, bool on) { w.run().set_cache_verify(on); }, nb::arg("on"))
+      .def("tracked_cache_bytes", [](ServeEngine&) {  // device bytes allocated under the cache tags (allocation records, independent of the Runner's own counters)
+        size_t b = 0;
+        for (const auto& r : devmem_live())
+          if (r.tag == "cache_snap" || r.tag == "cache_cow") b += r.bytes;
+        return b;
+      })
+      .def("auto_cache_budget", [](ServeEngine&) { return (double)q4m::Runner::auto_budget() / 1073741824.0; })  // GiB; call with the cache empty
+      .def("cache_clear", [](ServeEngine& w) {
+        auto s = w.run().control(1);
+        nb::gil_scoped_release rel;
+        std::vector<int32_t> out;
+        while (s->poll(out, 1000) != q4m::SESS_DONE) {
+        }
+      })
+      .def("set_cache_budget", [](ServeEngine& w, double gib) {
+        if (!(gib >= 0.0 && gib <= 1e6)) throw std::runtime_error("set_cache_budget: gib must be finite and >= 0");
+        w.run().set_cache_budget((size_t)(gib * (double)(1ull << 30)));
+      }, nb::arg("gib"))
+      .def("check_memory", [](ServeEngine& w, double cache_gib) {
+        if (w.runner && w.runner->depth() > 0) throw std::runtime_error("engine busy: a Session is running");
+        nb::gil_scoped_release rel;
+        w.e->mem_guard((size_t)(std::max(0.0, cache_gib) * 1073741824.0));
+      }, nb::arg("cache_gib"))
+      .def("mem_info", [](ServeEngine& w) {
+        const q4m::Engine::MemInfo mi = w.e->mem_info();
+        nb::dict d;
+        d["free"] = mi.free_b;
+        d["total"] = mi.total_b;
+        d["mem_available"] = mi.mem_available;
+        d["max_seq"] = w.e->max_seq();
+        d["kv_fp8"] = w.e->kv_fp8();
+        return d;
+      })
+      .def("shutdown", [](ServeEngine& w) {
+        nb::gil_scoped_release rel;
+        w.runner.reset();
+      });
+  {
+    nb::dict r;
+    r["draft_vocab"] = 65536;
+    m.attr("RECOMMENDED_OPTS") = r;
+  }
+  // ---- end Q7 ----
+  m.def("config", &config_dict, nb::arg("model_dir"));
+  m.def("check_load", &check_load, nb::arg("model_dir"), nb::arg("layers") = std::vector<int>{}, nb::arg("ple") = true,
+        nb::arg("lm_head") = true, nb::arg("mtp") = true, nb::arg("experts") = true, nb::arg("verify") = true);
+}

@@ -1,0 +1,274 @@
+{
+ "cases": {
+  "bad_int": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "n": "many"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "bare_function_after_think": {
+   "content": "<function=lookup>\n<parameter=city>\nParis\n</parameter>\n</function>",
+   "reasoning": "r",
+   "tool_calls": []
+  },
+  "bare_function_in_content": {
+   "content": "Use it like <function=lookup>\n<parameter=city>\nParis\n</parameter>\n</function> in your code.",
+   "reasoning": null,
+   "tool_calls": []
+  },
+  "call_after_content_off": {
+   "content": "Looking it up.",
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "call_after_reasoning": {
+   "content": "Looking it up.",
+   "reasoning": "need the weather",
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "call_directly_after_reasoning": {
+   "content": null,
+   "reasoning": "need the weather",
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "call_in_reasoning": {
+   "content": null,
+   "reasoning": "need the weather",
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "call_text_not_a_call": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": []
+  },
+  "missing_call_close": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "missing_fn_close": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "multiline_value": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "code": "def f():\n    return 1\n"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "no_params": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {},
+     "name": "noargs"
+    }
+   ]
+  },
+  "no_tools_declared": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "off_literal_think": {
+   "content": "<think>not reasoninganswer",
+   "reasoning": null,
+   "tool_calls": []
+  },
+  "param_no_newlines": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "plain_off": {
+   "content": "Hello there.",
+   "reasoning": null,
+   "tool_calls": []
+  },
+  "plain_off_tools": {
+   "content": "Hello there.",
+   "reasoning": null,
+   "tool_calls": []
+  },
+  "string_param_looks_json": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "123",
+      "code": "{\"not\": \"parsed\"}"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "text_after_call": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "think_basic": {
+   "content": "Hello there.",
+   "reasoning": "I should greet.",
+   "tool_calls": []
+  },
+  "think_dup_close": {
+   "content": "answermore",
+   "reasoning": "reason",
+   "tool_calls": []
+  },
+  "think_dup_open": {
+   "content": "answer",
+   "reasoning": "reason",
+   "tool_calls": []
+  },
+  "think_empty": {
+   "content": "Hello there.",
+   "reasoning": null,
+   "tool_calls": []
+  },
+  "think_newlines": {
+   "content": "\n\nHello there.",
+   "reasoning": "\nI should greet.\n",
+   "tool_calls": []
+  },
+  "think_unterminated": {
+   "content": null,
+   "reasoning": "still thinking about it",
+   "tool_calls": []
+  },
+  "two_calls": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "Paris"
+     },
+     "name": "lookup"
+    },
+    {
+     "arguments": {
+      "city": "Oslo",
+      "n": 3
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "typed_params": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "city": "007",
+      "flag": true,
+      "n": 42,
+      "obj": {
+       "a": 1
+      },
+      "x": 2.5,
+      "xs": [
+       1,
+       2,
+       3
+      ]
+     },
+     "name": "lookup"
+    }
+   ]
+  },
+  "unknown_tool": {
+   "content": null,
+   "reasoning": null,
+   "tool_calls": [
+    {
+     "arguments": {
+      "a": "1"
+     },
+     "name": "other"
+    }
+   ]
+  }
+ },
+ "vllm_image": "vllm/vllm-openai:qwen4-arm64-cu132"
+}
