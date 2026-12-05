@@ -72,7 +72,7 @@ __global__ void argmax_rows_kernel(const float* am_val, const int* am_idx, int n
     }
     __syncthreads();
   }
-  if (threadIdx.x == 0) out[t] = si[0];
+  if (threadIdx.x == 0) out[t] = si[0] == INT_MAX ? 0 : si[0];  // review 3 (q10 H9): all -inf / NaN: token 0, not an out-of-table embedding row
 }
 
 

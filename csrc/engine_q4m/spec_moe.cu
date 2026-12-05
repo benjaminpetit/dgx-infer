@@ -1,16 +1,18 @@
 // Multi-row union MoE for qwen4_moe (verify pass and MTP drafter), specialised from fast_moe.cu. T rows route independently (top-8 of 256, ascending
 // ids); the union of the selected experts is read once and every row that selected an expert is multiplied against it, so the weight traffic is
 // that of the union, not of T rows.
-//   rmoe_topk          one block per row: softmax + top-8 (the T = 1 kernel)
-//   rmoe_union         one block: unique experts, the mask of the rows that chose each and the slot (rank in the row's ascending list)
-//   rmoe_gate_up       routed units (expert x part) and the BF16 shared expert; per (row, slot) h = bf16(silu(g) * u)
-//   rmoe_requant       h -> the down-GEMV input: NVFP4 experts: A4 quantisation (decoded, exact in bf16); BF16 experts: copy
-//   rmoe_down_combine  per output row: every unique expert's down dot for every row that chose it, then per row the ascending-slot weighted sum,
+//   rmoe_topk          one block per row: softmax + top-8 (the T = 1 kernel); the last block to finish builds the union (unique experts in order of
+//                      first appearance, the mask of the rows that chose each and the slot = rank in the row's ascending list) with 64 threads
+//   rmoe_gate_up       routed units (expert x part) and the BF16 shared expert; per (row, slot) h = bf16(silu(g) * u), stored as bf16 (exact)
+//   rmoe_down_combine  prologue: h -> the down-GEMV input (NVFP4 experts: A4 quantisation, decoded, exact in bf16; BF16 experts: copy) into smem;
+//                      then per output row: every unique expert's down dot for every row that chose it, then per row the ascending-slot weighted sum,
 //                      the shared expert, the shared gate and the hyperconnection combine -> next residual state
+// Rows are independent: nothing here assumes the T rows belong to one sequence (T <= 8: the union mask is a 32-bit row bitmap, slots are per (expert, row)).
 // Per row, with NVFP4 experts, every product and reduction is that of the T = 1 kernels (bitwise equal); the smem activations are the same
 // values stored as bf16 (A4-decoded values and bf16 activations are exactly representable).
 #include <cstdio>
 #include <map>
+#include <tuple>
 #include <utility>
 #include <stdexcept>
 
@@ -24,6 +26,8 @@ constexpr int XPB = H + H / 32 * 8;           // padded bf16 activation row (256
 constexpr int HQB = INTER + INTER / 32 * 8;   // padded bf16 intermediate row (576)
 
 __device__ __forceinline__ int pb(int k) { return k + (k >> 5) * 8; }
+// h (silu(g) * u rounded to bf16) is stored as bf16: the same value as the former f32 copy, half the bytes (a.hq is a float buffer of 2x the size)
+__device__ __forceinline__ bf16* hqb(const RMoeArgs& a) { return reinterpret_cast<bf16*>(a.hq); }
 __device__ __forceinline__ float lo_(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float hi_(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
 
@@ -56,12 +60,16 @@ __device__ __forceinline__ float dbf(uint4 w, const bf16* xp, float acc) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------- top-k / union
-__global__ void __launch_bounds__(256) rmoe_topk_kernel(const bf16* rlog_all, int32_t* ids_all, float* wts_all) {
+__global__ void __launch_bounds__(256) rmoe_topk_kernel(const bf16* rlog_all, int32_t* ids_all, float* wts_all, int T, int32_t* u_exp, uint32_t* u_mask,
+                                                        int8_t* u_slot, int32_t* n_u) {
   __shared__ float red[32];
   __shared__ float wv[8];
   __shared__ int wi[8];
   __shared__ int sel_i[TOPK];
   __shared__ float sel_v[TOPK];
+  __shared__ int s_last;
+  __shared__ int s_ids[64];
+  __shared__ int s_first[64];
   const int e = threadIdx.x, lane = e & 31, warp = e >> 5, t = blockIdx.x;
   const bf16* rlog = rlog_all + (size_t)t * 264;
   int32_t* ids = ids_all + t * 8;
@@ -130,27 +138,47 @@ __global__ void __launch_bounds__(256) rmoe_topk_kernel(const bf16* rlog_all, in
       ids[r] = id[r];
       wts[r] = w[r];
     }
+    // arrival counter n_u[1] (zero at allocation, reset by the last block): the last block to finish owns the union of all T rows
+    __threadfence();
+    s_last = atomicAdd(reinterpret_cast<unsigned*>(n_u + 1), 1u) == (unsigned)T - 1;
   }
-}
-
-__global__ void rmoe_union_kernel(const int32_t* ids, int T, int32_t* u_exp, uint32_t* u_mask, int8_t* u_slot, int32_t* n_u) {
-  pdl_wait();
-  if (threadIdx.x != 0) return;
-  int n = 0;
-  for (int t = 0; t < T; ++t)
-    for (int j = 0; j < TOPK; ++j) {
-      const int e = ids[t * 8 + j];
-      int u = 0;
-      while (u < n && u_exp[u] != e) ++u;
-      if (u == n) {
-        u_exp[n] = e;
-        u_mask[n] = 0;
-        ++n;
+  __syncthreads();
+  if (!s_last) return;
+  __threadfence();
+  // union in order of first appearance (row-major, ascending slot), identical to the sequential scan: entry k = t * 8 + j is the first of its expert
+  // iff no earlier entry has the same id; its union index is the number of first entries before it
+  const int n = T * TOPK;
+  if (e < n) s_ids[e] = __ldcg(ids_all + e);
+  __syncthreads();
+  if (e < n) {
+    bool first = true;
+    for (int k = 0; k < e; ++k)
+      if (s_ids[k] == s_ids[e]) {
+        first = false;
+        break;
       }
-      u_mask[u] |= 1u << t;
-      u_slot[u * 8 + t] = (int8_t)j;
-    }
-  *n_u = n;
+    s_first[e] = first;
+  }
+  __syncthreads();
+  if (e < n && s_first[e]) {
+    int u = 0;
+    for (int k = 0; k < e; ++k) u += s_first[k];
+    const int ex = s_ids[e];
+    uint32_t m = 0;
+    for (int k = e; k < n; ++k)
+      if (s_ids[k] == ex) {
+        m |= 1u << (k >> 3);
+        u_slot[u * 8 + (k >> 3)] = (int8_t)(k & 7);
+      }
+    u_exp[u] = ex;
+    u_mask[u] = m;
+  }
+  if (e == 0) {
+    int tot = 0;
+    for (int k = 0; k < n; ++k) tot += s_first[k];
+    *n_u = tot;
+    n_u[1] = 0;
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------- gate / up
@@ -231,7 +259,7 @@ __global__ void __launch_bounds__(256, BFE ? 1 : 2) rmoe_gate_up_kernel(const RM
             au = dnb(P.u[q], P.su[q], xf + (size_t)t * XPB + c * 40, au);
           }
           const float g = bf16r(__fmul_rn(warp_sum(ag), alpha1)), uu = bf16r(__fmul_rn(warp_sum(au), alpha1));
-          if (lane == 0) a.hq[((size_t)t * NSL + a.u_slot[u * 8 + t]) * INTER + i0 + k] = bf16r(__fmul_rn(siluf_(g), uu));
+          if (lane == 0) hqb(a)[((size_t)t * NSL + a.u_slot[u * 8 + t]) * INTER + i0 + k] = __float2bfloat16_rn(__fmul_rn(siluf_(g), uu));
         }
         if (k == 0) ld_pair(R[0], w13e, s13e, i0 + 3, lane);
       }
@@ -276,7 +304,7 @@ __global__ void __launch_bounds__(256, BFE ? 1 : 2) rmoe_gate_up_kernel(const RM
         for (int t = 0; t < TT; ++t)
           if ((mask >> t) & 1u) {
             const float g = bf16r(warp_sum(ag[t])), uu = bf16r(warp_sum(au[t]));
-            if (lane == 0) a.hq[((size_t)t * NSL + a.u_slot[u * 8 + t]) * INTER + i0 + k] = bf16r(__fmul_rn(siluf_(g), uu));
+            if (lane == 0) hqb(a)[((size_t)t * NSL + a.u_slot[u * 8 + t]) * INTER + i0 + k] = __float2bfloat16_rn(__fmul_rn(siluf_(g), uu));
           }
       }
     }
@@ -321,52 +349,55 @@ __global__ void __launch_bounds__(256, BFE ? 1 : 2) rmoe_gate_up_kernel(const RM
 #pragma unroll
       for (int t = 0; t < TT; ++t) {
         const float g = bf16r(warp_sum(ag[t])), uu = bf16r(warp_sum(au[t]));
-        if (lane == 0) a.hq[((size_t)t * NSL + TOPK) * INTER + i0 + r] = bf16r(__fmul_rn(bf16r(siluf_(g)), uu));
+        if (lane == 0) hqb(a)[((size_t)t * NSL + TOPK) * INTER + i0 + r] = __float2bfloat16_rn(__fmul_rn(bf16r(siluf_(g)), uu));
       }
     }
   }
 }
 
-// ------------------------------------------------------------------------------------------------------------------------- requant
-// grid (T, 9) x 32 threads: slot j < 8: A4 requantisation of h with the expert's down input scale (NVFP4) or a plain copy (BF16 experts); slot 8: copy
-template <bool BFE>
-__global__ void __launch_bounds__(32) rmoe_requant_kernel(const RMoeArgs a) {
-  const int t = blockIdx.x, sl = blockIdx.y, g = threadIdx.x;
-  pdl_wait();
-  const float* hq = a.hq + ((size_t)t * NSL + sl) * INTER;
-  bf16* hd = a.hd + ((size_t)t * NSL + sl) * INTER;
-  float v[16];
-#pragma unroll
-  for (int q = 0; q < 4; ++q) {
-    const float4 f = *reinterpret_cast<const float4*>(hq + g * 16 + 4 * q);
-    v[4 * q] = f.x;
-    v[4 * q + 1] = f.y;
-    v[4 * q + 2] = f.z;
-    v[4 * q + 3] = f.w;
-  }
-  if (BFE || sl == TOPK) {
-#pragma unroll
-    for (int j = 0; j < 16; ++j) hd[g * 16 + j] = __float2bfloat16_rn(v[j]);
-  } else {
-    uint32_t packed[2];
-    uint8_t sb;
-    nvfp4_quant_group_codes(v, a.qs[a.ids[t * 8 + sl] * 4 + 2], packed, sb);
-    const float sa = e4m3_to_f32(sb);
-#pragma unroll
-    for (int j = 0; j < 16; ++j) hd[g * 16 + j] = __float2bfloat16_rn(__fmul_rn(e2m1_to_f32((packed[j >> 3] >> (4 * (j & 7))) & 15u), sa));
-  }
-  pdl_trigger();
-}
-
 // ------------------------------------------------------------------------------------------------------------------------- down + combine
-__device__ __forceinline__ void load_hs(bf16* hsb, const bf16* hd, int T, int tid) {
-  for (int idx = tid; idx < T * NSL * (INTER / 8); idx += 256) {
-    const int row = idx / (INTER / 8), q = idx % (INTER / 8);
-    *reinterpret_cast<uint4*>(hsb + (size_t)row * HQB + pb(q * 8)) = *reinterpret_cast<const uint4*>(hd + (size_t)row * INTER + q * 8);
+// The down-GEMV input of (row t, slot sl) is h requantised with the expert's down input scale (NVFP4 experts, slots < 8: A4 codes decoded, exact in
+// bf16) or h itself (shared expert, BF16 experts). Every CTA builds all T * 9 rows in smem: 16 elements per thread, h read as bf16 (it is bf16-valued).
+template <bool BFE>
+__device__ __forceinline__ void build_hs(bf16* hsb, const RMoeArgs& a, const float* s_gs, int T, int tid, int nthr) {
+  const bf16* hq = reinterpret_cast<const bf16*>(a.hq);
+  for (int idx = tid; idx < T * NSL * 32; idx += nthr) {
+    const int row = idx >> 5, g = idx & 31;
+    const int t = row / NSL, sl = row - t * NSL;
+    const uint4 h0 = *reinterpret_cast<const uint4*>(hq + (size_t)row * INTER + g * 16);
+    const uint4 h1 = *reinterpret_cast<const uint4*>(hq + (size_t)row * INTER + g * 16 + 8);
+    bf16* dst = hsb + (size_t)row * HQB + pb(g * 16);
+    if (BFE || sl == TOPK) {
+      *reinterpret_cast<uint4*>(dst) = h0;
+      *reinterpret_cast<uint4*>(dst + 8) = h1;
+    } else {
+      const uint32_t hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+      float v[16];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        v[2 * i] = lo_(hw[i]);
+        v[2 * i + 1] = hi_(hw[i]);
+      }
+      uint32_t packed[2];
+      uint8_t sb;
+      nvfp4_quant_group_codes(v, s_gs[t * 8 + sl], packed, sb);
+      const float sa = e4m3_to_f32(sb);
+      uint32_t o[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint32_t k0 = (packed[(2 * i) >> 3] >> (4 * ((2 * i) & 7))) & 15u;
+        const uint32_t k1 = (packed[(2 * i + 1) >> 3] >> (4 * ((2 * i + 1) & 7))) & 15u;
+        const uint16_t b0 = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(e2m1_to_f32(k0), sa)));
+        const uint16_t b1 = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(e2m1_to_f32(k1), sa)));
+        o[i] = (uint32_t)b0 | ((uint32_t)b1 << 16);
+      }
+      *reinterpret_cast<uint4*>(dst) = make_uint4(o[0], o[1], o[2], o[3]);
+      *reinterpret_cast<uint4*>(dst + 8) = make_uint4(o[4], o[5], o[6], o[7]);
+    }
   }
 }
 
-// final per-row combine (lane 0): ascending-slot weighted sum + shared expert + gate + hyperconnection combine
+// final per-row combine (lane 0): ascending-slot weighted sum + shared expert + gate + hyperconnection combine (BF16-expert kernel)
 __device__ __forceinline__ void finish_row(const RMoeArgs& a, int t, int r, const float* yw, float ysh) {
   float acc = 0.f;
 #pragma unroll
@@ -387,15 +418,72 @@ struct DownRow {
   uint4 shv[2];
 };
 
-__global__ void __launch_bounds__(256, 1) rmoe_down_nv_kernel(const RMoeArgs a) {
+// NR (<= 4) rows t0.. against the 16-lane half-warp's expert: the weights are decoded once (e2m1 * block scale, exactly the factor dnb forms) and the
+// NR fma chains run side by side. Per row the products, their order and the 4-step butterfly are those of dnb + the shuffle reduction of the T = 1 kernel.
+template <int NR>
+__device__ __forceinline__ void dn_chunk(const uint4 w, const float s0, const float s1, const bf16* hb, const int t0, const int t1, const int t2, const int t3,
+                                         const uint32_t mask, const uint8_t* sl, const float al2, float* ywl, const int c) {
+  const int tq[4] = {t0, t1, t2, t3};
+  const bf16* xp[NR];
+  int slot[NR];
+  bool on[NR];
+  float acc[NR];
+#pragma unroll
+  for (int q = 0; q < NR; ++q) {
+    on[q] = (mask >> tq[q]) & 1u;
+    slot[q] = on[q] ? (int)sl[tq[q]] : 0;
+    xp[q] = hb + (size_t)(tq[q] * NSL + slot[q]) * HQB;
+    acc[q] = 0.f;
+  }
+  const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+  for (int wi = 0; wi < 4; ++wi) {
+    const float sc = wi < 2 ? s0 : s1;
+    float wf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) wf[j] = e2m1_fast((words[wi] >> (4 * j)) & 15u) * sc;
+#pragma unroll
+    for (int q = 0; q < NR; ++q) {
+      const uint4 x = *reinterpret_cast<const uint4*>(xp[q] + 8 * wi);
+      const float xv[8] = {lo_(x.x), hi_(x.x), lo_(x.y), hi_(x.y), lo_(x.z), hi_(x.z), lo_(x.w), hi_(x.w)};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc[q] = fmaf(xv[j], wf[j], acc[q]);
+    }
+  }
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1)
+#pragma unroll
+    for (int q = 0; q < NR; ++q) acc[q] += __shfl_xor_sync(0xffffffffu, acc[q], o);
+#pragma unroll
+  for (int q = 0; q < NR; ++q)
+    if (on[q] && c == 0) ywl[tq[q] * 8 + slot[q]] = bf16r(__fmul_rn(acc[q], al2));
+}
+
+// smem: hsb [T * 9][HQB] bf16 | yw [nwarp][64] | s_w [64] | s_gs [64] | s_al2 [64] | s_sg [8] | s_m [32] | s_mask [64] | s_slot [64][8]
+size_t dn_smem(int T, int nwarp) {
+  return (size_t)T * NSL * HQB * sizeof(bf16) + ((size_t)nwarp * 64 + 64 * 3 + 8 + 32 + 64) * 4 + 64 * 8;
+}
+size_t dnbf_smem(int T) { return (size_t)T * NSL * HQB * sizeof(bf16) + 8 * 64 * sizeof(float); }
+int dn_threads(int T) { return T >= 5 ? 512 : 256; }
+
+template <int TT>
+__global__ void __launch_bounds__(512, 1) rmoe_down_nv_kernel(const RMoeArgs a) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  bf16* hsb = reinterpret_cast<bf16*>(smem_raw);                       // [T*9][HQB]
-  float* yw = reinterpret_cast<float*>(hsb + (size_t)a.T * NSL * HQB);  // [8 warps][64]
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nthr = blockDim.x, nwarp = nthr >> 5;
+  bf16* hsb = reinterpret_cast<bf16*>(smem_raw);
+  float* yw = reinterpret_cast<float*>(hsb + (size_t)TT * NSL * HQB);
+  float* s_w = yw + nwarp * 64;
+  float* s_gs = s_w + 64;
+  float* s_al2 = s_gs + 64;
+  float* s_sg = s_al2 + 64;
+  float* s_m = s_sg + 8;
+  uint32_t* s_mask = reinterpret_cast<uint32_t*>(s_m + 32);
+  uint8_t* s_slot = reinterpret_cast<uint8_t*>(s_mask + 64);
   const int half = lane >> 4, c = lane & 15;
-  const int gw = blockIdx.x * 8 + warp, nw = gridDim.x * 8;
-  // PDL: the union (n_u, u_exp) was produced two kernels back and is complete by now (the previous kernel waited for it before it triggered), so the
-  // expert weights are requested before waiting for the requantised h of the previous kernel
+  const int gw = blockIdx.x * nwarp + warp, nw = gridDim.x * nwarp;
+  // PDL: the union (n_u, u_exp, ...), the routing and the router logits were produced before the gate / up kernel and are complete by now (every CTA of the
+  // gate / up kernel passed its griddepcontrol.wait before this kernel could start), so the expert weights and these tables are requested before waiting
+  // for h of the previous kernel
   const int nu = *a.n_u;
   const int ng = (nu + 7) >> 3;
   const int nrw = gw < H ? (H - gw + nw - 1) / nw : 0;
@@ -420,49 +508,99 @@ __global__ void __launch_bounds__(256, 1) rmoe_down_nv_kernel(const RMoeArgs a) 
       for (int k = 0; k < 2; ++k) R.shv[k] = ldg16(a.shd_w + (size_t)r * INTER + (size_t)(lane + 32 * k) * 8);
     }
   };
-  DownRow cur, nxt, nxt2;  // two groups of weights in flight while the current one is computed
+  DownRow cur, nxt;
   if (total > 0) load(cur, 0);
-  if (total > 1) load(nxt, 1);
+  for (int i = tid; i < nu; i += nthr) {
+    s_mask[i] = a.u_mask[i];
+    s_al2[i] = a.qs[a.u_exp[i] * 4 + 3];
+  }
+  for (int i = tid; i < nu * 8; i += nthr) s_slot[i] = (uint8_t)a.u_slot[i];
+  if (tid < TT * 8) {
+    s_w[tid] = a.wts[tid];
+    s_gs[tid] = a.qs[a.ids[tid] * 4 + 2];
+  }
+  if (tid < TT) s_sg[tid] = sigmoidf_(ldbf(a.rlog + (size_t)tid * 264 + NE));
+  if (tid < TT * 4) s_m[tid] = __fmul_rn(2.0f, sigmoidf_(__fdiv_rn(ldbf(a.inj + (tid >> 2) * 8 + (tid & 3)), 4.0f)));
+  __syncthreads();  // s_gs is read by every thread of build_hs
   pdl_wait();
-  load_hs(hsb, a.hd, a.T, tid);
+  build_hs<false>(hsb, a, s_gs, TT, tid, nthr);
   __syncthreads();
   pdl_trigger();
+  const int mt = lane >> 2, ms = lane & 3;  // finish: lane = (row mt, stream ms)
+  float* ywl = yw + warp * 64;
   for (int i = 0; i < total; ++i) {
-    if (i + 2 < total) load(nxt2, i + 2);
+    if (i + 1 < total) load(nxt, i + 1);
     const int m = i / ng, g = i % ng;
     const int r = gw + m * nw;
+    float xm = 0.f;
+    if (g == ng - 1 && mt < TT) xm = ldbf(a.Xm + (size_t)mt * H4 + ms * H + r);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int u = g * 8 + 2 * j + half;
-      const bool valid = u < nu;
-      const int uc = valid ? u : 0;
-      const uint32_t mask = valid ? a.u_mask[uc] : 0u;
-      const float al2 = a.qs[a.u_exp[uc] * 4 + 3];
       const int ub = g * 8 + 2 * j;  // the pair of experts of this j (one per half-warp): rows chosen by neither need no dot
-      const uint32_t mpair = (ub < nu ? a.u_mask[ub] : 0u) | (ub + 1 < nu ? a.u_mask[ub + 1] : 0u);
-      for (int t = 0; t < a.T; ++t) {
-        if (!((mpair >> t) & 1u)) continue;
-        const bool on = (mask >> t) & 1u;
-        const int slot = on ? (int)a.u_slot[uc * 8 + t] : 0;
-        float acc = dnb(cur.w2v[j], cur.s2v[j], hsb + (size_t)(t * NSL + slot) * HQB + c * 40, 0.f);
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-        if (on && c == 0) yw[warp * 64 + t * 8 + slot] = bf16r(__fmul_rn(acc, al2));
+      uint32_t rem = (ub < nu ? s_mask[ub] : 0u) | (ub + 1 < nu ? s_mask[ub + 1] : 0u);
+      if (!rem) continue;
+      const int u = ub + half;
+      const int uc = u < nu ? u : 0;
+      const uint32_t mask = u < nu ? s_mask[uc] : 0u;
+      const float al2 = s_al2[uc];
+      const uint8_t* sl = s_slot + uc * 8;
+      const float s0 = e4m3_to_f32((uint8_t)(cur.s2v[j] & 0xff)), s1 = e4m3_to_f32((uint8_t)(cur.s2v[j] >> 8));
+      const bf16* hb = hsb + c * 40;
+      while (rem) {
+        const int t0 = __ffs(rem) - 1;
+        rem &= rem - 1;
+        int t1 = 0, t2 = 0, t3 = 0, n = 1;
+        if (rem) {
+          t1 = __ffs(rem) - 1;
+          rem &= rem - 1;
+          n = 2;
+        }
+        if (rem) {
+          t2 = __ffs(rem) - 1;
+          rem &= rem - 1;
+          n = 3;
+        }
+        if (rem) {
+          t3 = __ffs(rem) - 1;
+          rem &= rem - 1;
+          n = 4;
+        }
+        switch (n) {
+          case 1: dn_chunk<1>(cur.w2v[j], s0, s1, hb, t0, t1, t2, t3, mask, sl, al2, ywl, c); break;
+          case 2: dn_chunk<2>(cur.w2v[j], s0, s1, hb, t0, t1, t2, t3, mask, sl, al2, ywl, c); break;
+          case 3: dn_chunk<3>(cur.w2v[j], s0, s1, hb, t0, t1, t2, t3, mask, sl, al2, ywl, c); break;
+          default: dn_chunk<4>(cur.w2v[j], s0, s1, hb, t0, t1, t2, t3, mask, sl, al2, ywl, c); break;
+        }
       }
     }
     if (g == ng - 1) {
       __syncwarp();
-      for (int t = 0; t < a.T; ++t) {
-        float ash = 0.f;
+      float ash[TT];
 #pragma unroll
-        for (int k = 0; k < 2; ++k) ash = dbf(cur.shv[k], hsb + (size_t)(t * NSL + TOPK) * HQB + pb((lane + 32 * k) * 8), ash);
-        const float ysh = bf16r(warp_sum(ash));
-        if (lane == 0) finish_row(a, t, r, yw + warp * 64, ysh);
+      for (int t = 0; t < TT; ++t) {
+        ash[t] = dbf(cur.shv[0], hsb + (size_t)(t * NSL + TOPK) * HQB + pb(lane * 8), 0.f);
+        ash[t] = dbf(cur.shv[1], hsb + (size_t)(t * NSL + TOPK) * HQB + pb((lane + 32) * 8), ash[t]);
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) ash[t] += __shfl_xor_sync(0xffffffffu, ash[t], o);
+      // every lane holds every row's shared-expert result (the butterfly is symmetric); lane (mt, ms) finishes stream ms of row mt
+      float ysh = 0.f;
+#pragma unroll
+      for (int t = 0; t < TT; ++t)
+        if (t == mt) ysh = bf16r(ash[t]);
+      if (mt < TT) {
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < TOPK; ++j) acc = __fadd_rn(acc, __fmul_rn(ywl[mt * 8 + j], s_w[mt * 8 + j]));
+        const float routed = bf16r(acc);
+        const float o = __fadd_rn(routed, __fmul_rn(s_sg[mt], ysh));
+        a.Xout[(size_t)mt * H4 + ms * H + r] = __float2bfloat16_rn(__fadd_rn(xm, __fmul_rn(o, s_m[mt * 4 + ms])));
       }
       __syncwarp();
     }
     cur = nxt;
-    nxt = nxt2;
   }
 }
 
@@ -474,7 +612,7 @@ __global__ void __launch_bounds__(256, 1) rmoe_down_bf_kernel(const RMoeArgs a) 
   const int gw = blockIdx.x * 8 + warp, nw = gridDim.x * 8;
   pdl_wait();
   const int nu = *a.n_u;
-  load_hs(hsb, a.hd, a.T, tid);
+  build_hs<true>(hsb, a, nullptr, a.T, tid, 256);
   __syncthreads();
   pdl_trigger();
   for (int r = gw; r < H; r += nw) {
@@ -518,7 +656,6 @@ __global__ void __launch_bounds__(256, 1) rmoe_down_bf_kernel(const RMoeArgs a) 
 }
 
 size_t gu_smem(int T) { return (size_t)T * XPB * sizeof(bf16); }
-size_t dn_smem(int T) { return (size_t)T * NSL * HQB * sizeof(bf16) + 8 * 64 * sizeof(float); }
 int sms() {
   static int n = 0;
   if (!n && cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0) != cudaSuccess) n = 48;
@@ -528,19 +665,26 @@ template <class K>
 void set_smem(K k, size_t bytes) {
   if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes) != cudaSuccess) throw std::runtime_error("rmoe: smem attribute");
 }
-int down_blocks(const void* k, size_t smem) {
-  static std::map<std::pair<const void*, size_t>, int> cache;
-  auto key = std::make_pair(k, smem);
+int down_blocks(const void* k, int threads, size_t smem) {
+  static std::map<std::tuple<const void*, int, size_t>, int> cache;
+  auto key = std::make_tuple(k, threads, smem);
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   int nb = 1;
-  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k, 256, smem) != cudaSuccess || nb < 1) nb = 1;
+  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k, threads, smem) != cudaSuccess || nb < 1) nb = 1;
   return cache[key] = nb * sms();
+}
+template <int TT>
+void launch_dn(const RMoeArgs& a, cudaStream_t s) {
+  const int thr = dn_threads(TT);
+  const size_t smem = dn_smem(TT, thr / 32);
+  launch_pdl(rmoe_down_nv_kernel<TT>, dim3(down_blocks((const void*)rmoe_down_nv_kernel<TT>, thr, smem)), dim3(thr), smem, s, a);
 }
 }  // namespace
 
-void rmoe_topk(const RMoeArgs& a, cudaStream_t s) { launch_pdl(rmoe_topk_kernel, dim3(a.T), dim3(256), 0, s, a.rlog, a.ids, a.wts); }
-void rmoe_union(const RMoeArgs& a, cudaStream_t s) { launch_pdl(rmoe_union_kernel, dim3(1), dim3(32), 0, s, (const int32_t*)a.ids, a.T, a.u_exp, a.u_mask, a.u_slot, a.n_u); }
+void rmoe_topk(const RMoeArgs& a, cudaStream_t s) {
+  launch_pdl(rmoe_topk_kernel, dim3(a.T), dim3(256), 0, s, a.rlog, a.ids, a.wts, a.T, a.u_exp, a.u_mask, a.u_slot, a.n_u);
+}
 template <bool BFE, int TT>
 void launch_gu(const RMoeArgs& a, cudaStream_t s) {
   launch_pdl(rmoe_gate_up_kernel<BFE, TT>, dim3(TT * TOPK * 16 + 32), dim3(256), gu_smem(TT), s, a);
@@ -563,14 +707,23 @@ void rmoe_gate_up(const RMoeArgs& a, cudaStream_t s) {
   if (a.bf16_experts) launch_gu_t<true>(a, s);
   else launch_gu_t<false>(a, s);
 }
-void rmoe_requant(const RMoeArgs& a, cudaStream_t s) {
-  if (a.bf16_experts) launch_pdl(rmoe_requant_kernel<true>, dim3(a.T, NSL), dim3(32), 0, s, a);
-  else launch_pdl(rmoe_requant_kernel<false>, dim3(a.T, NSL), dim3(32), 0, s, a);
-}
 void rmoe_down_combine(const RMoeArgs& a, cudaStream_t s) {
-  const size_t smem = dn_smem(a.T);
-  if (a.bf16_experts) launch_pdl(rmoe_down_bf_kernel, dim3(down_blocks((const void*)rmoe_down_bf_kernel, smem)), dim3(256), smem, s, a);
-  else launch_pdl(rmoe_down_nv_kernel, dim3(down_blocks((const void*)rmoe_down_nv_kernel, smem)), dim3(256), smem, s, a);
+  if (a.bf16_experts) {
+    const size_t smem = dnbf_smem(a.T);
+    launch_pdl(rmoe_down_bf_kernel, dim3(down_blocks((const void*)rmoe_down_bf_kernel, 256, smem)), dim3(256), smem, s, a);
+    return;
+  }
+  switch (a.T) {
+    case 1: return launch_dn<1>(a, s);
+    case 2: return launch_dn<2>(a, s);
+    case 3: return launch_dn<3>(a, s);
+    case 4: return launch_dn<4>(a, s);
+    case 5: return launch_dn<5>(a, s);
+    case 6: return launch_dn<6>(a, s);
+    case 7: return launch_dn<7>(a, s);
+    case 8: return launch_dn<8>(a, s);
+  }
+  throw std::runtime_error("rmoe_down_combine: T must be 1..8");
 }
 template <bool BFE, int TT>
 void warm_gu() {
@@ -587,17 +740,27 @@ void warm_gu_t() {
   warm_gu<BFE, 7>();
   warm_gu<BFE, 8>();
 }
+template <int TT>
+void warm_dn() {
+  const int thr = dn_threads(TT);
+  const size_t smem = dn_smem(TT, thr / 32);
+  set_smem(rmoe_down_nv_kernel<TT>, smem);
+  down_blocks((const void*)rmoe_down_nv_kernel<TT>, thr, smem);  // the occupancy query is primed outside any stream capture
+}
 void rmoe_warm() {
   sms();
   warm_gu_t<false>();
   warm_gu_t<true>();
-  set_smem(rmoe_down_nv_kernel, dn_smem(TMAX));
-  set_smem(rmoe_down_bf_kernel, dn_smem(TMAX));
-  // occupancy depends on the smem size of each T: prime the queries outside any stream capture
-  for (int T = 1; T <= TMAX; ++T) {
-    down_blocks((const void*)rmoe_down_nv_kernel, dn_smem(T));
-    down_blocks((const void*)rmoe_down_bf_kernel, dn_smem(T));
-  }
+  warm_dn<1>();
+  warm_dn<2>();
+  warm_dn<3>();
+  warm_dn<4>();
+  warm_dn<5>();
+  warm_dn<6>();
+  warm_dn<7>();
+  warm_dn<8>();
+  set_smem(rmoe_down_bf_kernel, dnbf_smem(TMAX));
+  for (int T = 1; T <= TMAX; ++T) down_blocks((const void*)rmoe_down_bf_kernel, 256, dnbf_smem(T));
 }
 
 }  // namespace q4m

@@ -6,20 +6,22 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/spec_ctx.hpp"
+
+#include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload
 
 namespace q4m {
 namespace {
 using clk = std::chrono::steady_clock;
 double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
 
-constexpr int NGDN = 30;
-constexpr int AMS = 4096;  // argmax partials per row
 // auto-K cost model (ms), measured on the box (docs/qwen4_results.md Q5): cycle(K) = kCycBase + K * (kRowMs + kChainMs + lm_head(draft vocab))
 constexpr double kCycBase = 18.5, kRowMs = 3.6, kChainMs = 0.8;
 
@@ -38,93 +40,8 @@ void prof_mark(const char* t) {
     if (g_prof) prof_mark(tag);  \
   } while (0)
 
-struct RowBufs {
-  bf16 *Xm, *X0;
-  float *part, *rr;
-  bf16 *bi, *inj_a, *inj_m;
-  bf16 *z, *ba, *core, *attn_out;                 // GDN scratch (main model; `ba` of the verify is per layer in SpecCtx)
-  bf16 *qg, *kk, *vv, *iq, *qn, *gate, *iqq, *ao;
-  int32_t* sel;
-  float* attn_part;
-  bf16* rlog;
-  int32_t* ids;
-  float* wts;
-  int32_t* u_exp;
-  uint32_t* u_mask;
-  int8_t* u_slot;
-  int32_t* n_u;
-  float* hq;
-  bf16* hd;
-  bf16 *ple_rows, *ple_key, *ple_val, *gv, *gvn;  // PLE rows (main)
-  bf16 *e1, *h1, *ee, *hh;                        // drafter pre-stage
-};
-
-RSeg rseg(const Linear& l, uint8_t epi, bf16* y, int ystride) {
-  RSeg g{};
-  g.w = static_cast<const uint8_t*>(l.w.ptr);
-  g.sc = static_cast<const uint8_t*>(l.scale.ptr);
-  g.rows = l.N;
-  g.fmt = l.fmt == WFmt::MXFP8 ? GFMT_MXFP8 : GFMT_BF16;
-  g.aq = l.fmt == WFmt::MXFP8 ? 1 : 0;
-  g.epi = epi;
-  g.y = y;
-  g.ystride = ystride;
-  return g;
-}
-void rfinish(RGemvParams& p) {
-  p.row0[0] = 0;
-  for (int i = 0; i < p.nseg; ++i) p.row0[i + 1] = p.row0[i] + p.seg[i].rows;
-}
 }  // namespace
 
-struct Engine::SpecCtx {
-  DeviceBuffer pool;
-  size_t off = 0;
-  template <class T>
-  T* take(size_t n) {
-    const size_t a = (n * sizeof(T) + 255) & ~size_t(255);
-    if (off + a > pool.bytes) throw std::runtime_error("q4m spec pool exhausted");
-    T* p = reinterpret_cast<T*>(static_cast<char*>(pool.ptr) + off);
-    off += a;
-    return p;
-  }
-  SpecDev* dev = nullptr;
-  SpecDev* host = nullptr;  // pinned
-  int32_t* pcfg = nullptr;  // pinned {tau bits, force_c}
-  FastCtl *ctl = nullptr, *mctl = nullptr, *mctl1 = nullptr;
-  int32_t *vtok = nullptr, *am_tok = nullptr;
-  bf16 *XA = nullptr, *XB = nullptr, *XF = nullptr;
-  float *am_val = nullptr;
-  int* am_idx = nullptr;
-  bf16* logits = nullptr;  // [8][V] verify logits
-  bf16 *mx2 = nullptr, *mrows = nullptr, *hrow = nullptr, *mlogits = nullptr;
-  bf16 *g_qkv = nullptr, *g_conv = nullptr, *g_ba = nullptr;
-  RowBufs rb{}, mb{};
-  std::map<int, DeviceBuffer> S2;
-  std::vector<int> gi;  // layer -> GDN index
-  DeviceBuffer mck;     // MTP compressed keys
-  std::map<int, cudaGraphExec_t> graphs;
-  bool gpdl = false, gfp8 = false;
-  int nd = VOCAB, gnd = VOCAB;  // draft vocabulary (rows of the lm_head the drafter scores)
-  Engine::SpecOpts o;
-  bool active = false, done = false;
-  int T_next = 2, K_next = 3;
-  SpecDev last{};  // host copy after the previous sync
-  // statistics
-  double ms_cycles = 0, ms_begin = 0;
-  int64_t n_cycles = 0, n_tokens = 0;
-  int64_t n_rows = 0;
-  double alpha_num[8] = {0}, alpha_den[8] = {0};
-  bool warmed = false;
-  // sampling (Phase 6d port)
-  SampDev* samp = nullptr;
-  int32_t* counts = nullptr;
-  uint32_t* pbits = nullptr;
-  float* scr = nullptr;
-  float* sout = nullptr;  // pacc f32 [8] @0, res i32 [8] @8, full i32 [8] @16
-  bool sampling = false;  // the cycles of the current generation sample
-  bool samp_ready = false;
-};
 
 void Engine::spec_alloc() {
   if (spec_) return;
@@ -133,7 +50,9 @@ void Engine::spec_alloc() {
   auto sp = std::make_shared<SpecCtx>();
   SpecCtx& S = *sp;
   S.pool = DeviceBuffer::alloc((size_t)200 << 20);
-  S.dev = S.take<SpecDev>(1);
+  CUDA_CHECK(cudaMemset(S.pool.ptr, 0, S.pool.bytes));  // review 3 (q10 H9): scratch the chain-skip path reads before any kernel wrote it (S.mctl1)
+  S.devB = S.take<SpecDev>(kMaxSlots);  // Q9: one block per slot; S.dev follows the bound slot
+  S.dev = S.devB;
   S.ctl = S.take<FastCtl>(TMAX);
   S.mctl = S.take<FastCtl>(TMAX);
   S.mctl1 = S.take<FastCtl>(1);
@@ -145,13 +64,19 @@ void Engine::spec_alloc() {
   S.am_val = S.take<float>((size_t)TMAX * AMS);
   S.am_idx = S.take<int>((size_t)TMAX * AMS);
   S.logits = S.take<bf16>((size_t)TMAX * VOCAB);
-  S.mx2 = S.take<bf16>(H4);
+  S.mx2B = S.take<bf16>((size_t)kMaxSlots * H4);
+  S.mx2 = S.mx2B;
+  S.hrowB = S.take<bf16>((size_t)kMaxSlots * H);
+  S.mlogitsB = S.take<bf16>((size_t)kMaxSlots * VOCAB);
   S.mrows = S.take<bf16>((size_t)TMAX * H4);
   S.hrow = S.take<bf16>(H);
   S.mlogits = S.take<bf16>(VOCAB);
-  S.samp = S.take<SampDev>(1);
-  S.counts = S.take<int32_t>(VOCAB);
-  S.pbits = S.take<uint32_t>(VOCAB / 32 + 2);
+  S.sampB = S.take<SampDev>(kMaxSlots);
+  S.samp = S.sampB;
+  S.countsB = S.take<int32_t>((size_t)kMaxSlots * VOCAB);
+  S.counts = S.countsB;
+  S.pbitsB = S.take<uint32_t>((size_t)kMaxSlots * (VOCAB / 32 + 2));
+  S.pbits = S.pbitsB;
   S.scr = S.take<float>((size_t)TMAX * VOCAB);
   S.sout = S.take<float>(64);
   int ngdn = 0;
@@ -182,6 +107,7 @@ void Engine::spec_alloc() {
     B.gate = S.take<bf16>((size_t)TMAX * NQ * HD);
     B.iqq = S.take<bf16>((size_t)TMAX * IDX_H * IDX_D);
     B.ao = S.take<bf16>((size_t)TMAX * NQ * HD);
+    B.oq = S.take<bf16>((size_t)TMAX * 4096);
     B.sel = S.take<int32_t>(2052);
     B.attn_part = S.take<float>(ATTN_PART_ROW);
     B.rlog = S.take<bf16>((size_t)TMAX * 264);
@@ -208,7 +134,10 @@ void Engine::spec_alloc() {
   };
   mk(S.rb, true);
   mk(S.mb, false);
+  CUDA_CHECK(cudaMemset(S.rb.n_u, 0, 16));  // n_u[1]: arrival counter of the fused top-k / union kernel
+  CUDA_CHECK(cudaMemset(S.mb.n_u, 0, 16));
   CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.host), sizeof(SpecDev), cudaHostAllocDefault));
+  CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.hostB), sizeof(SpecDev) * kMaxSlots, cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.pcfg), 16, cudaHostAllocDefault));
   for (int L = 0; L < c_.n_layers; ++L)
     if (!w_.layers[L].is_attn) S.S2[L] = DeviceBuffer::alloc((size_t)GDN_NV * 128 * 128 * 4);
@@ -226,9 +155,11 @@ void Engine::spec_launch_ple_rows(int T, bf16* X) {
   const PleW& p = w_.ple;
   cudaStream_t s = f.s;
   for (int t = 0; t < T; ++t) {
+    // PLE offload: shadow = resident kernel + the ids it hashes (compared with the staged tags); disk = the staged kernel (spec_cycle staged the rows)
     PleArgs pa{S.ctl + t, p.rows.as<uint8_t>(), p.scale, f.ple_mult.as<int64_t>(), f.ple_sizes.as<int64_t>(), f.ple_off.as<int64_t>(), c_.eos,
-               B.ple_rows + (size_t)t * H, nullptr};
-    ple_lookup_dev(pa, s);
+               B.ple_rows + (size_t)t * H, (ple_ && ple_->shadow()) ? static_cast<int64_t*>(ple_->sh_ids.ptr) + t * 16 : nullptr};
+    if (p.staged) ple_lookup_dev_staged(pa, ple_->dev_late(ple_->vr, (int64_t)t * 16), s);  // late staging: waits for the host's flag
+    else ple_lookup_dev(pa, s);
   }
   RGemvParams g{};
   g.T = T;
@@ -320,14 +251,11 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     ga.core = B.core;
     rgdn_rec(ga, s);
   PROF("gdn_rec");
+    rgnorm_rows(B.core, B.z, 4096, g.norm_w.as<bf16>(), c_.eps, B.oq, T, s);  // the gated norm + qdq once per row, not once per CTA
     RGemvParams o = base();
     o.K = 4096;
-    o.x = B.core;
+    o.xq = B.oq;
     o.xstride = 4096;
-    o.pro = PRO_GDNNORM;
-    o.z = B.z;
-    o.gnorm_w = g.norm_w.as<bf16>();
-    o.eps = c_.eps;
     o.nseg = 1;
     o.seg[0] = rseg(g.out, EPI_COMBINE, B.attn_out, H);
     rfinish(o);
@@ -375,7 +303,7 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
       ap.ks = q.k_scale;
       ap.vs = q.v_scale;
       attn_prep(ap, s);
-      SelArgs sa{ctl + t, ap.iqq, ck, B.sel, cfg_.max_seq};
+      SelArgs sa{ctl + t, ap.iqq, ck, B.sel, cfg_.max_seq, f.sel_ws.as<float>()};  // LX: ws
       qsa_select(sa, s);
       AttnArgs aa{};
       aa.q = ap.qn;
@@ -395,6 +323,10 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     o.K = 4096;
     o.x = B.ao;
     o.xstride = 4096;
+    if (!mtp) {  // MXFP8 o_proj: the activation qdq once per row, not once per CTA (the drafter's o_proj is BF16 and takes the raw rows)
+      rquant_rows(B.ao, 4096, B.oq, T, 4096, s);
+      o.xq = B.oq;
+    }
     o.nseg = 1;
     o.seg[0] = rseg(q.o, EPI_COMBINE, B.attn_out, H);
     rfinish(o);
@@ -456,12 +388,9 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
   ma.inj = B.inj_m;
   ma.Xout = Xout;
   rmoe_topk(ma, s);
-  rmoe_union(ma, s);
   PROF("moe_topk_union");
   rmoe_gate_up(ma, s);
   PROF("moe_gate_up");
-  rmoe_requant(ma, s);
-  PROF("moe_requant");
   rmoe_down_combine(ma, s);
   PROF("moe_down");
 }
@@ -673,7 +602,7 @@ void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), in
   auto it = S.graphs.find(key);
   if (it == S.graphs.end()) {
     cudaGraph_t g;
-    CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
     try {
       (this->*launch)(arg);
     } catch (...) {
@@ -682,7 +611,7 @@ void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), in
     }
     CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
     cudaGraphExec_t e;
-    CUDA_CHECK(cudaGraphInstantiate(&e, g, 0));
+    { const cudaError_t ie_ = cudaGraphInstantiate(&e, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
     cudaGraphDestroy(g);
     it = S.graphs.emplace(key, e).first;
   }
@@ -705,20 +634,24 @@ int gate_n(const SpecDev& d, int nmax, double tau) {
 }
 }  // namespace
 
-int32_t Engine::spec_begin(const std::vector<int64_t>& prompt, const SpecOpts& o) {
+// Q9: spec_begin is split in three resumable parts so that the Runner can interleave the chunks of a long prefill with decode rounds of other slots:
+// pf_start (checks, reset / resume), pf_step (one prefill chunk of the main model + the drafter), pf_finish (first token, drafter state, device block).
+// The per-prompt locals live in SlotX::Run of the bound slot. spec_begin = pf_start, pf_step until done, pf_finish: the same code and order as before.
+void Engine::pf_start(const std::vector<int64_t>& prompt, const SpecOpts& o) {
   spec_alloc();
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   const auto t0 = clk::now();
   const int T = (int)prompt.size();
   if (T < 2) throw std::runtime_error("spec_begin: the prompt needs at least 2 tokens");
-  if (T + o.max_new + 16 > cfg_.max_seq) throw std::runtime_error("spec_begin: prompt + max_new + margin exceeds max_seq");
+  if (T + o.max_new + 16 > live_cap()) throw std::runtime_error("spec_begin: prompt + max_new + margin exceeds max_seq");
   if (o.k > 7) throw std::runtime_error("spec_begin: k <= 7");
   if (o.stop.size() > 16) throw std::runtime_error("spec_begin: at most 16 stop ids");
   S.o = o;
   S.nd = o.draft_vocab > 0 ? std::min(o.draft_vocab, VOCAB) : VOCAB;
   S.active = true;
   S.done = false;
+  S.fatal = false;
   S.n_cycles = S.n_tokens = S.n_rows = 0;
   S.ms_cycles = 0;
   for (int i = 0; i < 8; ++i) S.alpha_num[i] = S.alpha_den[i] = 0;
@@ -740,51 +673,163 @@ int32_t Engine::spec_begin(const std::vector<int64_t>& prompt, const SpecOpts& o
   }
   fast_set_pdl(o.pdl);
   f.pdl = o.pdl;
-  std::vector<uint16_t> hid, x4, smp, x2, hid_last, x4_last;
-  const bool fast_mtp = mtp_pf_fast_;  // Q8
   mtp_pf_begin_stats();
-  for (int c0 = o.resume; c0 < T; c0 += CH) {
-    if (o.cancel && o.cancel->load()) {
-      S.active = false;
-      throw SpecCancelled();
-    }
-    if (o.snap_at > 0 && c0 == o.snap_at && c0 > o.resume) {  // chunk boundary: the state here is that of a cold run's prefill at this position
-      snapshot();
-      snap_taken_ = true;
-    }
-    // ---- Q8 (multi-entry prefix cache, session.cpp): chunk-boundary snapshot hook and copy-on-write hook; both empty outside the serving Runner
-    if (o.on_boundary && c0 > o.resume) o.on_boundary(c0);
-    const int n = std::min(CH, T - c0);
-    if (o.pre_write) o.pre_write(c0, c0 + n);
-    // ---- end Q8
-    std::vector<int64_t> sub(prompt.begin() + c0, prompt.begin() + c0 + n);
-    const bool last = c0 + n == T;
-    const int m = last ? n - 1 : n;  // the last prompt row pairs with the first generated token
-    // Q8: with the fast drafter prefill the pre-mixer state of the chunk stays on the device (only the last row is read back); the drafter chunk
-    // runs right after the main chunk (pf_q4m_mtp.cpp). Otherwise the Q5 path: the whole chunk to the host, reference mtp_forward.
-    const auto tmain = clk::now();
-    prefill(sub, -1, CH, fast_mtp ? 1 : n, hid, x4);
-    const double ms_main = ms_since(tmain);
-    if (fast_mtp) {
-      if (m > 0) {
-        std::vector<int64_t> ids_m(prompt.begin() + c0 + 1, prompt.begin() + c0 + 1 + m);
-        mtp_pf_chunk(ids_m.data(), m, c0);
-      }
-      mtp_pf_note(ms_main, 0.0, true);
-    } else {
-      const auto tm = clk::now();
-      if (m > 0) {
-        std::vector<int64_t> ids_m(prompt.begin() + c0 + 1, prompt.begin() + c0 + 1 + m);
-        std::vector<uint16_t> xm(x4.begin(), x4.begin() + (size_t)m * H4);
-        mtp_forward(ids_m, xm, c0, smp, x2);
-      }
-      mtp_pf_note(ms_main, ms_since(tm), false);
-    }
-    if (last) {
-      hid_last.assign(hid.end() - H, hid.end());
-      x4_last.assign(x4.end() - H4, x4.end());
-    }
+  SpecRun& R = S.run;
+  R = SpecRun();
+  R.prompt = prompt;
+  R.T = T;
+  R.CH = CH;
+  R.c0 = o.resume;
+  R.started = true;
+  R.fast_mtp = mtp_pf_fast_;  // Q8
+  R.t0 = t0;
+}
+
+int Engine::pf_rows_left() {
+  if (!spec_) return 0;
+  const SpecRun& R = spec_->run;
+  return R.started ? std::max(0, R.T - R.c0) : 0;
+}
+
+// Q9b: rows of the prefill step that starts at row c0 (a multiple of CH): up to compute_chunk rows, but never across a row where the Runner's snapshot hook
+// (next_stop) or snap_at acts, so every snapshot is taken at the top of a step, as with 1024-row steps.
+static int pf_step_rows(const Engine::SpecOpts& o, int T, int CH, int c0) {
+  const int CC = std::max(CH, o.compute_chunk / CH * CH);
+  int n = std::min(CC, T - c0);
+  int stop = std::numeric_limits<int>::max();
+  if (o.snap_at > c0) stop = std::min(stop, o.snap_at);
+  if (o.on_boundary && o.next_stop) stop = std::min(stop, o.next_stop(c0));
+  if (stop > c0 && stop - c0 < n) n = stop - c0;
+  return n;
+}
+
+int Engine::pf_pos() const { return spec_ && spec_->run.started ? spec_->run.c0 : 0; }
+
+bool Engine::pf_step() {
+  if (pf_step_begin()) return true;
+  pf_step_layers(c_.n_layers);
+  return pf_step_end();
+}
+
+bool Engine::pf_step_begin() {
+  SpecCtx& S = *spec_;
+  const SpecOpts& o = S.o;
+  SpecRun& R = S.run;
+  if (!R.started) throw std::runtime_error("pf_step: call pf_start first");
+  if (R.c0 >= R.T) return true;
+  if (R.in_step) throw std::runtime_error("pf_step_begin: a step is already in flight");
+  const std::vector<int64_t>& prompt = R.prompt;
+  const int T = R.T, CH = R.CH, c0 = R.c0;
+  if (o.cancel && o.cancel->load()) {
+    S.active = false;
+    pf_abort();
+    throw SpecCancelled();
   }
+  if (o.snap_at > 0 && c0 == o.snap_at && c0 > o.resume) {  // chunk boundary: the state here is that of a cold run's prefill at this position
+    snapshot();
+    snap_taken_ = true;
+  }
+  // ---- Q8 (multi-entry prefix cache, session.cpp): chunk-boundary snapshot hook and copy-on-write hook; both empty outside the serving Runner
+  if (o.on_boundary && c0 > o.resume) o.on_boundary(c0);
+  const int n = pf_step_rows(o, T, CH, c0);
+  if (o.pre_write) o.pre_write(c0, c0 + n);
+  // ---- end Q8
+  R.sub.assign(prompt.begin() + c0, prompt.begin() + c0 + n);
+  R.tmain = clk::now();
+  // prefill(sub, -1, n, ...) of the earlier code, in parts
+  if (pos_ + n > live_cap()) throw std::runtime_error("prefill: max_seq exceeded (" + std::to_string(pos_ + n) + " > " + std::to_string(live_cap()) + ")");
+  pf_ctx(n);
+  for (int L = 0; L < c_.n_layers; ++L)
+    if (!w_.layers[L].loaded) throw std::runtime_error("prefill: all layers must be loaded");
+  if (!w_.ple.loaded) throw std::runtime_error("prefill: PLE must be loaded");
+  if (ple_) ple_clear_err();
+  pf_chunk_begin(R.sub, 0, n, n);  // review 2 (q10 M1): the current chunk's reads are queued BEFORE the read-ahead of the next one (it used to queue behind it)
+  if (ple_ && c0 + n < T) {  // PLE offload: the chunk after this one is gathered while this one computes
+    const int64_t cx[2] = {c0 + n >= 2 ? prompt[c0 + n - 2] : (int64_t)ple_ctx_[1], prompt[c0 + n - 1]};
+    ple_pf_ahead(prompt, (size_t)(c0 + n), pf_step_rows(o, T, CH, c0 + n), cx);
+  }
+  R.sn = n;
+  R.sL = 0;
+  R.in_step = true;
+  return false;
+}
+
+bool Engine::pf_step_layers(int k) {
+  SpecRun& R = spec_->run;
+  if (!R.in_step) throw std::runtime_error("pf_step_layers: no step in flight");
+  return pf_chunk_layers(R.sub, pos_, R.sn, R.sL, k);
+}
+
+bool Engine::pf_step_end() {
+  SpecCtx& S = *spec_;
+  SpecRun& R = S.run;
+  if (!R.in_step) throw std::runtime_error("pf_step_end: no step in flight");
+  if (R.sL < c_.n_layers) throw std::runtime_error("pf_step_end: layers are missing");
+  const int T = R.T, c0 = R.c0, n = R.sn;
+  const std::vector<int64_t>& prompt = R.prompt;
+  std::vector<uint16_t> smp, x2;
+  std::vector<uint16_t>& hid = R.shid;
+  std::vector<uint16_t>& x4 = R.sx4;
+  const bool fast_mtp = R.fast_mtp;
+  const bool last = c0 + n == T;
+  const int m = last ? n - 1 : n;  // the last prompt row pairs with the first generated token
+  // Q8: with the fast drafter prefill the pre-mixer state of the chunk stays on the device (only the last row is read back); the drafter chunk
+  // runs right after the main chunk (pf_q4m_mtp.cpp). Otherwise the Q5 path: the whole chunk to the host, reference mtp_forward.
+  const auto t_end0 = clk::now();
+  pf_chunk_tail(n, fast_mtp ? 1 : n, hid, x4);
+  pos_ += n;
+  const double ms_main = ms_since(R.tmain);
+  if (fast_mtp) {
+    if (m > 0) {
+      std::vector<int64_t> ids_m(prompt.begin() + c0 + 1, prompt.begin() + c0 + 1 + m);
+      mtp_pf_chunk(ids_m.data(), m, c0);
+    }
+    mtp_pf_note(ms_main, 0.0, true);
+  } else {
+    const auto tm = clk::now();
+    if (m > 0) {
+      std::vector<int64_t> ids_m(prompt.begin() + c0 + 1, prompt.begin() + c0 + 1 + m);
+      std::vector<uint16_t> xm(x4.begin(), x4.begin() + (size_t)m * H4);
+      mtp_forward(ids_m, xm, c0, smp, x2);
+    }
+    mtp_pf_note(ms_main, ms_since(tm), false);
+  }
+  if (last) {
+    R.hid_last.assign(hid.end() - H, hid.end());
+    R.x4_last.assign(x4.end() - H4, x4.end());
+  }
+  R.c0 = c0 + n;
+  bstats_.pf_steps += 1;
+  bstats_.pf_rows += n;
+  bstats_.pf_step_ms += ms_since(R.tmain);
+  bstats_.pf_end_ms += ms_since(t_end0);
+  R.in_step = false;
+  R.sub.clear();
+  hid.clear();
+  x4.clear();
+  return R.c0 >= T;
+}
+
+int32_t Engine::pf_finish() {
+  const auto t_fin0 = clk::now();
+  struct FinTimer {
+    Engine::BatchStats& b;
+    clk::time_point t;
+    ~FinTimer() {
+      b.pf_finishes += 1;
+      b.pf_finish_ms += std::chrono::duration<double, std::milli>(clk::now() - t).count();
+    }
+  } fin_timer{bstats_, t_fin0};
+  SpecCtx& S = *spec_;
+  FastCtx& f = *fast_;
+  const SpecOpts& o = S.o;
+  SpecRun& R = S.run;
+  if (!R.started || R.c0 < R.T) throw std::runtime_error("pf_finish: the prefill is not complete");
+  const std::vector<int64_t>& prompt = R.prompt;
+  const int T = R.T;
+  std::vector<uint16_t> smp, x2;
+  const std::vector<uint16_t>& hid_last = R.hid_last;
+  const std::vector<uint16_t>& x4_last = R.x4_last;
   S.sampling = o.sample && (o.sp.temperature > 0.f || o.sp.repetition_penalty != 1.f || o.sp.presence_penalty != 0.f || o.sp.frequency_penalty != 0.f);
   int32_t tok0;
   if (S.sampling) {  // the first token is sampled from the prefill logits (the reference lm_head row), counted, prompt bitmap set
@@ -832,7 +877,7 @@ int32_t Engine::spec_begin(const std::vector<int64_t>& prompt, const SpecOpts& o
   h.max_new = o.max_new;
   h.gen = 1;
   h.n_stop = (int)o.stop.size();
-  h.max_seq = cfg_.max_seq;
+  h.max_seq = live_cap();
   for (size_t i = 0; i < o.stop.size(); ++i) h.stop[i] = o.stop[i];
   h.conf_tau = o.tau > 0 ? o.tau : 0.f;
   h.draft[0] = d0;
@@ -847,8 +892,31 @@ int32_t Engine::spec_begin(const std::vector<int64_t>& prompt, const SpecOpts& o
   S.done = stops || o.max_new <= 1;
   S.K_next = o.k > 0 ? o.k : 2;
   S.T_next = 2;
-  S.ms_begin = ms_since(t0);
+  S.ms_begin = ms_since(R.t0);
+  if (ple_) ple_pf_reset();  // PLE offload
+  R.started = false;
+  R.hid_last.clear();
+  R.x4_last.clear();
+  R.prompt.clear();
+  R.prompt.shrink_to_fit();
   return tok0;
+}
+
+void Engine::pf_abort() {
+  if (ple_) ple_pf_reset();  // PLE offload: the chunks staged ahead are dropped
+  if (spec_) spec_->run = SpecRun();
+}
+
+int32_t Engine::spec_begin(const std::vector<int64_t>& prompt, const SpecOpts& o) {
+  pf_start(prompt, o);
+  try {
+    while (!pf_step()) {
+    }
+    return pf_finish();
+  } catch (...) {
+    pf_abort();
+    throw;
+  }
 }
 
 bool Engine::spec_done() const { return spec_ && spec_->done; }
@@ -858,18 +926,49 @@ std::vector<int32_t> Engine::spec_cycle() {
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   if (S.done) return {};
+  if (S.fatal) throw std::runtime_error("spec_cycle: a staged-row check failed in an earlier cycle of this sequence; its state is desynchronised (start it again)");
   const SpecOpts& o = S.o;
   const auto t0 = clk::now();
-  if (S.last.pos + 10 > cfg_.max_seq) throw std::runtime_error("spec_cycle: no room left in the sequence");
+  if (S.last.pos + 10 > live_cap()) throw std::runtime_error("spec_cycle: no room left in the sequence");
   const int Kt = std::max(1, std::min(S.K_next, 7));
   const int T = std::max(2, std::min(S.T_next, 8));
   const float tau = o.tau > 0 ? o.tau : 0.f;
   std::memcpy(S.pcfg, &tau, 4);
   CUDA_CHECK(cudaMemcpyAsync(&S.dev->conf_tau, S.pcfg, 4, cudaMemcpyHostToDevice, f.s));
-  spec_run_graph(T + (S.sampling ? 32 : 0), o.graph, &Engine::spec_launch_verify, T);
-  for (int i = 1; i < Kt; ++i) spec_run_graph(100, o.graph, &Engine::spec_launch_chain, 0);
+  if (ple_) ple_vr_arm();  // PLE offload: late staging, the graph is launched first and the rows follow (host state: pending token, its context, the drafts)
+  // Q9b: a sequence below 64K rows needs no long-select kernels (they return at once): its graphs are captured without them
+  const bool shortp = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB && S.last.pos + 24 < 65536;
+  const int vb = shortp ? 256 : 0;
+  SelLongGuard sel_guard(!shortp);
+  try {
+    spec_run_graph(T + (S.sampling ? 32 : 0) + vb, o.graph, &Engine::spec_launch_verify, T);
+  } catch (...) {
+    ple_release_late();  // review 3 (q10 M2): an eager launch that threw after layer 1 left a kernel spinning on the late-staging flag
+    throw;
+  }
+  if (ple_) {
+    ple_spec_stage(S.last, T);  // this cycle's rows; the PLE kernel of layer 1 waits for them only if they are not there yet
+    ple_verify_post_launch(T);
+    ple_early_issue(S.dev, 0, f.s);  // early staging: the state after the verify graph (new pending token, first draft)
+  }
+  for (int i = 1; i < Kt; ++i) {
+    spec_run_graph(100 + vb, o.graph, &Engine::spec_launch_chain, 0);
+    if (ple_) ple_early_issue(S.dev, i, f.s);
+  }
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
+  if (ple_) {
+    ple_->enqueue_readback(f.s);  // the staged-row check flag rides along with the SpecDev copy
+    ple_early_poll(Kt);           // reads of the next cycle's rows start while the verify / chain graphs still run
+  }
   CUDA_CHECK(cudaStreamSynchronize(f.s));
+  if (ple_) {
+    try {
+      ple_consume_check();  // nothing of this cycle (tokens, state) is used when a staged-row check failed
+    } catch (...) {
+      S.fatal = true;
+      throw;
+    }
+  }
   const SpecDev& d = *S.host;
   S.last = d;
   std::vector<int32_t> out(d.emit, d.emit + std::max(0, std::min(d.n_emit, 8)));
@@ -984,7 +1083,7 @@ void Engine::spec_test_verify(const std::vector<int32_t>& toks, int force_c, boo
   h.ple_ctx[1] = ple_ctx_[1];
   h.max_new = 1 << 30;
   h.gen = 1;
-  h.max_seq = cfg_.max_seq;
+  h.max_seq = live_cap();
   for (int i = 1; i < T; ++i) h.draft[i - 1] = toks[i];
   h.n_prod = T - 1;
   h.force_c = force_c;
@@ -993,7 +1092,12 @@ void Engine::spec_test_verify(const std::vector<int32_t>& toks, int force_c, boo
   CUDA_CHECK(cudaMemcpy(S.dev, &h, sizeof h, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemset(S.mx2, 0, (size_t)H4 * 2));  // the drafter state is not under test
   S.sampling = false;
+  if (ple_) {  // PLE offload (the seam's rows are known to the host): staged before the launch
+    ple_vr_arm();
+    ple_stage_verify(toks.data(), T, ple_ctx_);
+  }
   spec_run_graph(T, graph, &Engine::spec_launch_verify, T);
+  if (ple_) ple_verify_post_launch(T);
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
   logits.resize((size_t)T * VOCAB);
   x4.resize((size_t)T * H4);
@@ -1002,6 +1106,7 @@ void Engine::spec_test_verify(const std::vector<int32_t>& toks, int force_c, boo
   CUDA_CHECK(cudaMemcpyAsync(x4.data(), S.XF, x4.size() * 2, cudaMemcpyDeviceToHost, f.s));
   CUDA_CHECK(cudaMemcpyAsync(argmax.data(), S.am_tok, (size_t)T * 4, cudaMemcpyDeviceToHost, f.s));
   CUDA_CHECK(cudaStreamSynchronize(f.s));
+  if (ple_) ple_check_now();  // PLE offload
   committed = S.host->c;
   S.last = *S.host;
   S.active = true;
@@ -1039,12 +1144,22 @@ void Engine::spec_test_mtp(const std::vector<int32_t>& ids, const std::vector<ui
 // Per-stage GPU ms of one verify pass (T rows) or one chain step, eager, PDL off, averaged over `iters` passes from the current (speculating) state.
 std::map<std::string, double> Engine::spec_profile(int T, int iters, bool chain) {
   if (!spec_ || !spec_->active) throw std::runtime_error("spec_profile: call spec_begin first");
+  if (w_.ple.staged) throw std::runtime_error("spec_profile: not available with ngram_mode 2 (its passes re-run rows that were not staged)");
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   std::map<std::string, double> r;
   const bool pdl0 = f.pdl;
   fast_set_pdl(false);
   g_ps = f.s;
+  struct Restore {  // review 3 (q10 H12): a throw inside the loop must not leave g_prof set / PDL off / ~200 events behind
+    std::function<void()> fn;
+    ~Restore() { fn(); }
+  } restore{[&] {
+    g_prof = false;
+    for (auto& p : g_pev) cudaEventDestroy(p.second);
+    g_pev.clear();
+    fast_set_pdl(pdl0);
+  }};
   for (int it = 0; it < iters + 1; ++it) {
     for (auto& p : g_pev) cudaEventDestroy(p.second);
     g_pev.clear();
@@ -1066,7 +1181,6 @@ std::map<std::string, double> Engine::spec_profile(int T, int iters, bool chain)
     cudaEventElapsedTime(&tot, g_pev.front().second, g_pev.back().second);
     r["total"] += tot / iters;
   }
-  fast_set_pdl(pdl0);
   return r;
 }
 

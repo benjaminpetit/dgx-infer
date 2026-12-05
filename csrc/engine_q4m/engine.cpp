@@ -1,5 +1,6 @@
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/fast.hpp"
+#include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload (ple_q4m_stage.cpp)
 
 #include <algorithm>
 #include <cmath>
@@ -39,11 +40,16 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   o.load_experts = cfg.load_experts;
   o.load_lm_head = cfg.load_lm_head;
   o.verify = cfg.verify;
+  // ---- PLE offload: a missing / unverified / foreign sidecar fails here, before the minutes of weight loading; disk mode does not load the table
+  ple_preflight(model_dir);
+  o.ple_table = cfg.ngram_mode != 2;
+  // ---- end PLE offload
   cudaStream_t s;
   CUDA_CHECK(cudaStreamCreate(&s));
   rep_ = load_engine_weights(model_dir, o, w_, s);
   cudaStreamDestroy(s);
   if (!rep_.ok()) throw std::runtime_error("q4m weight load failed (see load_report)");
+  ple_open_store(model_dir);  // PLE offload: the sidecar's identity is checked against the loaded checkpoint before anything is served
   arena_.buf = DeviceBuffer::alloc(cfg.arena_mib << 20);
   kv_fp8_ = cfg.kv_fp8;
   moe_mode_ = cfg.moe_mode;
@@ -78,7 +84,12 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   reset();
 }
 
-Engine::~Engine() { cudaDeviceSynchronize(); }
+Engine::~Engine() {
+  cudaDeviceSynchronize();
+  for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);  // review 3 (q10 H12): the batched verify graphs
+  bgraphs_.clear();
+  ple_close_store();  // PLE offload: bounded shutdown of the sidecar reader (a stalled disk must not hold docker stop)
+}
 
 void Engine::reset() {
   for (auto& [L, g] : gdn_) {
@@ -204,7 +215,7 @@ bf16* Engine::qsa(int L, const LayerW& lw, bool mtp, const bf16* x, int T, int p
   const QsaW& q = lw.qsa;
   AttnCache& c = kv_.at(mtp ? c_.n_layers : L);
   if (c.len != pos0) throw std::runtime_error("q4m qsa: KV length " + std::to_string(c.len) + " != pos0 " + std::to_string(pos0));
-  if (pos0 + T > cfg_.max_seq) throw std::runtime_error("q4m qsa: max_seq exceeded");
+  if (pos0 + T > live_cap()) throw std::runtime_error("q4m qsa: max_seq exceeded");
   const bool fp8 = kv_fp8_;
   auto proj = [&](const Linear& l, const bf16* in_q, int N, int K) {
     bf16* o = A<bf16>((size_t)T * N);
@@ -412,7 +423,13 @@ void Engine::ple(bf16* X, int T, const std::vector<int64_t>& ids) {
   tap("ple.in", X, "bf16", {T, H4});
   tap("ple.ids", gd, "i64", {T, 16});
   bf16* rows = A<bf16>((size_t)T * H);
-  ple_lookup(p.rows.as<uint8_t>(), gd, T * 16, p.scale, rows);
+  if (ple_) {  // PLE offload: the rows come from the sidecar (staged in sub-chunks); the staged-row check is read before the result is used
+    ple_clear_err();
+    ple_ref_lookup(gid, gd, T, rows);
+    ple_check_now();
+  } else {
+    ple_lookup(p.rows.as<uint8_t>(), gd, T * 16, p.scale, rows);
+  }
   tap("ple.ngram_embedding", rows, "bf16", {T, H});
   bf16* key = A<bf16>((size_t)T * H4);
   bf16* val = A<bf16>((size_t)T * H);

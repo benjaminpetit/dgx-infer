@@ -13,6 +13,8 @@
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
+#include "engine_q4m/pf_q4m_ops.hpp"  // LX: pf_dec_ws_bytes
+#include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload
 
 namespace q4m {
 void gemv_warm();
@@ -43,6 +45,7 @@ void finish(GemvParams& p) {
 
 
 void Engine::set_pdl(bool v) {
+  fast_alloc();  // review 3 (q10 M3): before the context exists the global flag changed but FastCtx::pdl did not (graph cache keys desynchronised)
   fast_set_pdl(v);
   if (fast_) fast_->pdl = v;
 }
@@ -50,7 +53,11 @@ void Engine::set_pdl(bool v) {
 void Engine::fast_alloc() {
   if (fast_) return;
   auto f = std::make_shared<FastCtx>();
-  CUDA_CHECK(cudaStreamCreateWithFlags(&f->s, cudaStreamNonBlocking));
+  {  // Q9b: the decode stream has the highest priority, so that its (small) kernels get SMs before the queued blocks of a prefill that runs beside it
+    int least = 0, greatest = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&f->s, cudaStreamNonBlocking, greatest));
+  }
   f->pool = DeviceBuffer::alloc((size_t)48 << 20);
   f->ctl = f->take<FastCtl>(1);
   f->out_tok = f->take<int32_t>(4096);
@@ -107,6 +114,9 @@ void Engine::fast_alloc() {
     CUDA_CHECK(cudaMemcpy(f->ple_off.ptr, w_.ple.offsets.data(), 16 * 8, cudaMemcpyHostToDevice));
   }
   f->qs.resize(c_.n_layers);
+  // ---- LX (1M context) begin
+  if (cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB) f->sel_ws = DeviceBuffer::alloc(pf_dec_ws_bytes(cfg_.max_seq));
+  // ---- LX end
   for (int L = 0; L < c_.n_layers; ++L) {
     if (w_.layers[L].loaded && w_.layers[L].is_attn) f->ck[L] = DeviceBuffer::alloc((size_t)(cfg_.max_seq / IDX_G + 1) * IDX_D * 2);
     if (!w_.layers[L].loaded || !w_.layers[L].moe.ws2.ptr) continue;
@@ -162,9 +172,11 @@ void Engine::fast_launch_ple(bf16* X) {
   const PleW& p = w_.ple;
   cudaStream_t s = f.s;
   ftap("ple.in", X, "bf16", {1, H4});
+  // PLE offload: shadow = resident kernel + the ids it hashes (compared with the staged tags); disk = the staged kernel (the caller staged the row)
   PleArgs pa{f.ctl, p.rows.as<uint8_t>(), p.scale, f.ple_mult.as<int64_t>(), f.ple_sizes.as<int64_t>(), f.ple_off.as<int64_t>(), c_.eos,
-             f.ple_rows, tap_ ? f.ple_ids : nullptr};
-  ple_lookup_dev(pa, s);
+             f.ple_rows, (tap_ || (ple_ && ple_->shadow())) ? f.ple_ids : nullptr};
+  if (p.staged) ple_lookup_dev_staged(pa, ple_->dev(ple_->t1), s);
+  else ple_lookup_dev(pa, s);
   ftap("ple.ids", f.ple_ids, "i64", {1, 16});
   ftap("ple.ngram_embedding", f.ple_rows, "bf16", {1, H});
   GemvParams g{};
@@ -296,7 +308,7 @@ void Engine::fast_launch_layer(int L, bf16* Xin, bf16* Xout) {
     ftap(P + "attn.gate", f.gate, "bf16", {1, NQ, HD});
     ftap(P + "attn.k", f.kdbg, "bf16", {1, NKV, HD});
     ftap(P + "attn.v", f.vv, "bf16", {1, NKV, HD});
-    SelArgs sa{f.ctl, f.iqq, f.ck.at(L).as<bf16>(), f.sel, cfg_.max_seq};
+    SelArgs sa{f.ctl, f.iqq, f.ck.at(L).as<bf16>(), f.sel, cfg_.max_seq, f.sel_ws.as<float>()};  // LX: ws
     qsa_select(sa, s);
     AttnArgs aa{};
     aa.q = f.qn;
@@ -429,7 +441,7 @@ void to_host_ctl(Engine*, int) {}
 
 int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits) {
   if (!fast_ || fast_->ck_pos != pos_) throw std::runtime_error("q4m fast_step: call fast_begin after reference steps / reset");
-  if (pos_ + 1 > cfg_.max_seq) throw std::runtime_error("q4m fast_step: max_seq exceeded");
+  if (pos_ + 1 > live_cap()) throw std::runtime_error("q4m fast_step: max_seq exceeded");
   FastCtx& f = *fast_;
   CUDA_CHECK(cudaDeviceSynchronize());
   FastCtl h{};
@@ -438,16 +450,22 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
   h.step = 0;
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
+  if (ple_) ple_stage_t1(tok, ple_ctx_);  // PLE offload: this step's 16 rows (the host knows the token and the context)
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
   if (graph && !tap_) {
     if (!f.gexec || f.g_pdl_key != f.pdl || f.g_fp8_key != kv_fp8_) {
       if (f.gexec) cudaGraphExecDestroy(f.gexec);
       f.gexec = nullptr;
       cudaGraph_t g;
-      CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeGlobal));
-      fast_launch_step();
+      CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
+      try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
+        fast_launch_step();
+      } catch (...) {
+        cudaStreamEndCapture(f.s, &g);
+        throw;
+      }
       CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
-      CUDA_CHECK(cudaGraphInstantiate(&f.gexec, g, 0));
+      { const cudaError_t ie_ = cudaGraphInstantiate(&f.gexec, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
       cudaGraphDestroy(g);
       f.g_pdl_key = f.pdl;
       f.g_fp8_key = kv_fp8_;
@@ -456,6 +474,7 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
   } else {
     fast_launch_step();
   }
+  if (ple_) ple_t1_post_launch();  // PLE offload: shadow compare, the staged-row flag rides along with the sync below
   FastCtl o{};
   CUDA_CHECK(cudaMemcpyAsync(&o, f.ctl, sizeof o, cudaMemcpyDeviceToHost, f.s));
   if (logits) {
@@ -463,6 +482,7 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
     CUDA_CHECK(cudaMemcpyAsync(logits->data(), f.logits, (size_t)VOCAB * 2, cudaMemcpyDeviceToHost, f.s));
   }
   CUDA_CHECK(cudaStreamSynchronize(f.s));
+  if (ple_) ple_consume_check();  // PLE offload: nothing of this step is used (token, logits, position) when a staged-row check failed
   pos_ = o.pos;
   ple_ctx_[0] = o.ple_ctx[0];
   ple_ctx_[1] = o.ple_ctx[1];
@@ -474,7 +494,16 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
 
 std::vector<int64_t> Engine::fast_generate(int64_t tok, int n, bool graph) {
   if (!fast_ || fast_->ck_pos != pos_) throw std::runtime_error("q4m fast_generate: call fast_begin first");
-  if (n > 4096 || pos_ + n > cfg_.max_seq) throw std::runtime_error("q4m fast_generate: too many steps");
+  if (n > 4096 || pos_ + n > live_cap()) throw std::runtime_error("q4m fast_generate: too many steps");
+  if (ple_) {  // PLE offload: the rows of a step depend on the token the previous step produced, so the host runs one step at a time (fast_step stages and checks)
+    std::vector<int64_t> out;
+    int64_t t = tok;
+    for (int i = 0; i < n; ++i) {
+      t = fast_step(t, graph, nullptr);
+      out.push_back(t);
+    }
+    return out;
+  }
   FastCtx& f = *fast_;
   CUDA_CHECK(cudaDeviceSynchronize());
   FastCtl h{};
@@ -490,10 +519,15 @@ std::vector<int64_t> Engine::fast_generate(int64_t tok, int n, bool graph) {
       f.gexec = nullptr;
       // capture on a scratch pass: the captured launches are not executed, so no state moves
       cudaGraph_t g;
-      CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeGlobal));
-      fast_launch_step();
+      CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
+      try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
+        fast_launch_step();
+      } catch (...) {
+        cudaStreamEndCapture(f.s, &g);
+        throw;
+      }
       CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
-      CUDA_CHECK(cudaGraphInstantiate(&f.gexec, g, 0));
+      { const cudaError_t ie_ = cudaGraphInstantiate(&f.gexec, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
       cudaGraphDestroy(g);
       f.g_pdl_key = f.pdl;
       f.g_fp8_key = kv_fp8_;
@@ -518,7 +552,8 @@ std::vector<int64_t> Engine::fast_generate(int64_t tok, int n, bool graph) {
 
 std::vector<double> Engine::fast_time(int steps, bool graph) {
   if (!fast_ || fast_->ck_pos != pos_) throw std::runtime_error("q4m fast_time: call fast_begin first");
-  if (steps > 4096 || pos_ + steps > cfg_.max_seq) throw std::runtime_error("q4m fast_time: too many steps");
+  if (steps > 4096 || pos_ + steps > live_cap()) throw std::runtime_error("q4m fast_time: too many steps");
+  if (w_.ple.staged) throw std::runtime_error("q4m fast_time: not available with ngram_mode 2 (the steps are device-fed; use fast_generate / spec)");
   FastCtx& f = *fast_;
   CUDA_CHECK(cudaDeviceSynchronize());
   FastCtl h{};
@@ -532,10 +567,15 @@ std::vector<double> Engine::fast_time(int steps, bool graph) {
     if (f.gexec) cudaGraphExecDestroy(f.gexec);
     f.gexec = nullptr;
     cudaGraph_t g;
-    CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeGlobal));
-    fast_launch_step();
+    CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
+    try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
+      fast_launch_step();
+    } catch (...) {
+      cudaStreamEndCapture(f.s, &g);
+      throw;
+    }
     CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
-    CUDA_CHECK(cudaGraphInstantiate(&f.gexec, g, 0));
+    { const cudaError_t ie_ = cudaGraphInstantiate(&f.gexec, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
     cudaGraphDestroy(g);
     f.g_pdl_key = f.pdl;
     f.g_fp8_key = kv_fp8_;
@@ -571,7 +611,7 @@ std::vector<double> Engine::fast_time(int steps, bool graph) {
 void Engine::fast_synth(int n, uint32_t seed) {
   fast_alloc();
   FastCtx& f = *fast_;
-  if (n + 8 > cfg_.max_seq) throw std::runtime_error("q4m fast_synth: n too large for max_seq");
+  if (n + 8 > live_cap()) throw std::runtime_error("q4m fast_synth: n too large for max_seq");
   CUDA_CHECK(cudaDeviceSynchronize());
   for (auto& [L, c] : kv_) {
     if (L == c_.n_layers) continue;
@@ -610,17 +650,20 @@ std::vector<uint16_t> Engine::fast_layer(int L, const std::vector<uint16_t>& Xh,
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
   CUDA_CHECK(cudaMemcpyAsync(f.X0, Xh.data(), H4 * 2, cudaMemcpyHostToDevice, f.s));
   f.ov = ov;
+  if (ple_ && L == c_.ple_layer) ple_stage_t1(tok, ple_ctx_);  // PLE offload
   if (L == c_.ple_layer) fast_launch_ple(f.X0);
   fast_launch_layer(L, f.X0, f.X1);
   std::vector<uint16_t> out(H4);
   CUDA_CHECK(cudaMemcpyAsync(out.data(), f.X1, H4 * 2, cudaMemcpyDeviceToHost, f.s));
   CUDA_CHECK(cudaStreamSynchronize(f.s));
+  if (ple_ && L == c_.ple_layer) ple_check_now();  // PLE offload
   f.ov.clear();
   if (lw.is_attn) kv_.at(L).len = pos_ + 1;
   return out;
 }
 
 void Engine::snapshot() {
+  if (ple_) ple_check_now();  // PLE offload (review F1): no snapshot is taken from state computed with an unchecked staged row
   fast_alloc();
   FastCtx& f = *fast_;
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -871,7 +914,7 @@ std::map<std::string, double> Engine::fast_kbench(const std::string& which, int 
     const int nb = pos / IDX_G;
     ck_build(c.raw.as<bf16>(), nb, q.ik_norm.as<bf16>(), f.ck.at(Lq).as<bf16>(), s);
     CUDA_CHECK(cudaStreamSynchronize(s));
-    SelArgs sa{f.ctl, f.iqq, f.ck.at(Lq).as<bf16>(), f.sel, cfg_.max_seq};
+    SelArgs sa{f.ctl, f.iqq, f.ck.at(Lq).as<bf16>(), f.sel, cfg_.max_seq, f.sel_ws.as<float>()};  // LX: ws
     AttnArgs aa{};
     aa.q = f.qn;
     aa.gate = f.gate;

@@ -14,6 +14,11 @@
 namespace q4m {
 
 struct Engine::FastCtx {
+  // review 3 (q10 H12): the graph and the stream are released with the context (the buffers are DeviceBuffers); the caller has synchronised the device
+  ~FastCtx() {
+    if (gexec) cudaGraphExecDestroy(gexec);
+    if (s) cudaStreamDestroy(s);
+  }
   cudaStream_t s = nullptr;
   cudaGraphExec_t gexec = nullptr;
   bool g_pdl_key = false, g_fp8_key = false;
@@ -54,6 +59,7 @@ struct Engine::FastCtx {
   bf16* logits;
   std::vector<DeviceBuffer> qs;  // per layer f32[256][4]
   std::map<int, DeviceBuffer> ck;
+  DeviceBuffer sel_ws;  // LX (1M context): decode / verify select score workspace (max_seq > 65536 only)
   // snapshot
   std::map<int, DeviceBuffer> snap_hist, snap_S;
   DeviceBuffer snap_ple;

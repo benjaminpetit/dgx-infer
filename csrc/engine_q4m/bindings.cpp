@@ -13,7 +13,15 @@
 #include <optional>
 
 #include "engine_q4m/engine.hpp"
+// ---- LX begin
+#include <map>
+namespace q4m {
+std::map<std::string, double> lx_select_check(int N, int T, uint32_t seed, int mode, int pf_min_nb);
+std::map<std::string, double> lx_attn_check(int N, int T, uint32_t seed);
+}  // namespace q4m
+// ---- LX end
 #include "engine_q4m/pf_q4m_ops.hpp"
+#include "engine_q4m/ple_q4m_stage.hpp"
 #include "engine_q4m/session.hpp"
 #include "engine_q4m/spec.hpp"
 #include "engine_q4m/weights.hpp"
@@ -138,10 +146,88 @@ q4m::Engine::SpecOpts mk_spec_opts(int k, float tau, bool graph, bool pdl, int m
   return o;
 }
 
+// ---- PLE n-gram offload (ple_q4m_stage.cpp): stats dict shared by Engine and ServeEngine
+nb::dict ngram_stats_dict(q4m::Engine& e) {
+  const q4m::PleStats s = e.ple_stats();
+  nb::dict d;
+  d["mode"] = s.mode;
+  d["mode_name"] = s.mode == 2 ? "disk" : s.mode == 1 ? "shadow" : "resident";
+  d["early"] = s.early;
+  d["resident_table_bytes"] = s.resident_table_bytes;
+  d["host_bytes"] = s.host_bytes;
+  d["pinned_bytes"] = s.pinned_bytes;
+  d["device_bytes"] = s.device_bytes;
+  d["t1_stages"] = s.t1_stages;
+  d["verify_stages"] = s.verify_stages;
+  d["pf_stages"] = s.pf_stages;
+  d["ref_stages"] = s.ref_stages;
+  d["entries"] = s.entries;
+  d["stage_ms"] = (double)s.stage_ns / 1e6;
+  d["stage_ms_max"] = (double)s.stage_ns_max / 1e6;
+  d["early_loops"] = s.early_loops;
+  d["early_rows"] = s.early_rows;
+  d["early_ms"] = (double)s.early_ns / 1e6;
+  d["pf_prep_hits"] = s.pf_prep_hits;
+  d["pf_prep_misses"] = s.pf_prep_misses;
+  d["shadow_bytes_compared"] = s.shadow_bytes_compared;
+  d["shadow_byte_mismatch"] = s.shadow_byte_mismatch;
+  d["shadow_id_mismatch"] = s.shadow_id_mismatch;
+  d["shadow_ids_compared"] = s.shadow_ids_compared;
+  d["err_checks"] = s.err_checks;
+  d["err_flagged"] = s.err_flagged;
+  d["t1_us_p50"] = s.t1_us_p50;
+  d["t1_us_p99"] = s.t1_us_p99;
+  d["t1_n"] = s.t1_n;
+  d["verify_us_p50"] = s.verify_us_p50;
+  d["verify_us_p99"] = s.verify_us_p99;
+  d["verify_n"] = s.verify_n;
+  d["pf_us_p50"] = s.pf_us_p50;
+  d["pf_us_p99"] = s.pf_us_p99;
+  d["pf_n"] = s.pf_n;
+  d["t1_ms"] = (double)s.t1_ns / 1e6;
+  d["verify_ms"] = (double)s.verify_ns / 1e6;
+  d["pf_ms"] = (double)s.pf_ns / 1e6;
+  nb::dict r;
+  r["fetches"] = s.rs.fetches;
+  r["rows_requested"] = s.rs.rows_requested;
+  r["rows_unique"] = s.rs.rows_unique;
+  r["lru_hits"] = s.rs.lru_hits;
+  r["joined"] = s.rs.joined;
+  r["reads"] = s.rs.reads;
+  r["bytes_read"] = s.rs.bytes_read;
+  r["prefetch_calls"] = s.rs.prefetch_calls;
+  r["prefetch_rows"] = s.rs.prefetch_rows;
+  r["evictions"] = s.rs.evictions;
+  r["err_io"] = s.rs.err_io;
+  r["err_short"] = s.rs.err_short;
+  r["err_crc"] = s.rs.err_crc;
+  r["err_timeout"] = s.rs.err_timeout;
+  r["read_ms"] = (double)s.rs.read_ns / 1e6;
+  r["wait_ms"] = (double)s.rs.wait_ns / 1e6;
+  r["fetch_ms"] = (double)s.rs.fetch_ns / 1e6;
+  r["max_fetch_ms"] = (double)s.rs.max_fetch_ns / 1e6;
+  r["lru_rows"] = s.rs.lru_rows;
+  r["lru_capacity"] = s.rs.lru_capacity;
+  d["store"] = r;
+  return d;
+}
+bool ngram_opt(q4m::EngineConfig& c, const std::string& k, nb::handle v) {
+  if (k == "ngram_mode") c.ngram_mode = nb::cast<int>(v);
+  else if (k == "ngram_sidecar") c.ngram_sidecar = nb::cast<std::string>(v);
+  else if (k == "ngram_threads") c.ngram_threads = nb::cast<int>(v);
+  else if (k == "ngram_lru_mib") c.ngram_lru_mib = nb::cast<int>(v);
+  else if (k == "ngram_early") c.ngram_early = nb::cast<bool>(v);
+  else if (k == "ngram_direct") c.ngram_direct = nb::cast<bool>(v);
+  else if (k == "ngram_timeout_ms") c.ngram_timeout_ms = nb::cast<int>(v);
+  else return false;
+  return true;
+}
+// ---- end PLE offload
+
 struct PyEngine {
   std::unique_ptr<q4m::Engine> e;
   PyEngine(const std::string& dir, std::vector<int> layers, bool ple, bool mtp, bool experts, bool lm_head, int max_seq, bool kv_fp8, int moe_mode,
-           int arena_mib) {
+           int arena_mib, const nb::dict& ngram = nb::dict()) {
     q4m::EngineConfig c;
     c.layers = std::move(layers);
     c.load_ple = ple;
@@ -152,6 +238,9 @@ struct PyEngine {
     c.kv_fp8 = kv_fp8;
     c.moe_mode = moe_mode;
     c.arena_mib = (size_t)arena_mib;
+    for (auto kv : ngram) {  // PLE offload options (ngram_mode, ngram_sidecar, ngram_threads, ngram_lru_mib, ngram_early, ngram_direct, ngram_timeout_ms)
+      if (!ngram_opt(c, nb::cast<std::string>(kv.first), kv.second)) throw std::runtime_error("unknown ngram option " + nb::cast<std::string>(kv.first));
+    }
     nb::gil_scoped_release rel;
     e = std::make_unique<q4m::Engine>(dir, c);
   }
@@ -163,45 +252,129 @@ namespace {
 struct ServeEngine {
   std::unique_ptr<q4m::Engine> e;
   std::unique_ptr<q4m::Runner> runner;  // declared after e: destroyed (thread joined) first
+  bool closed = false;  // review 2 (C1): set under the GIL by shutdown(); run() refuses afterwards (no second Runner on the engine)
+  double dec_share = 1.0;    // review 2 (M2)
+  double dec_free = 0.3;
+  int grow_reserve = 8192;   // review 2 (H2)
+  bool no_move = false;      // review 2 (H2): test seam
   int draft_vocab = 65536;
+  int dec_per_chunk = 2;  // Q9
+  int compute_chunk = 1024;  // Q9b
+  int pf_jump = 1;           // Q9b
+  int pf_overlap = 0;        // Q9b
   explicit ServeEngine(std::unique_ptr<q4m::Engine> x) : e(std::move(x)) {}
   q4m::Runner& run() {
-    if (!runner) runner = std::make_unique<q4m::Runner>(*e);
+    if (closed) throw q4m::EngineUnavailable("the engine is shut down");
+    if (!runner) {
+      runner = std::make_unique<q4m::Runner>(*e);
+      runner->set_decode_share(dec_share);
+      runner->set_decode_share_free(dec_free);
+      runner->set_grow_reserve(grow_reserve);
+      runner->set_no_move(no_move);
+      runner->set_decode_per_chunk(dec_per_chunk);
+      runner->set_compute_chunk(compute_chunk);
+      runner->set_pf_jump(pf_jump);
+      runner->set_pf_overlap(pf_overlap);
+    }
     return *runner;
   }
 };
 constexpr int kServeMargin = 64;  // rows the engine keeps beyond the served context (spec_begin's 16-row margin, block alignment)
 ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
   q4m::EngineConfig c;
-  int served = 8192, draft_vocab = 65536;
+  int served = 8192, draft_vocab = 65536, vocab_valid = 248077, n_slots = 1, slot_ctx = 131072, dpc = 2, cchunk = 1024, pfj = 1, pfo = 0, grow = 8192;
+  double share = 1.0, share_free = 0.3;
+  bool nomove = false;  // review fixes (L4): vocab_valid; Q9: slots, slot_ctx, decode_per_chunk
   for (auto kv : o) {
     const std::string k = nb::cast<std::string>(kv.first);
     if (k == "max_seq") served = nb::cast<int>(kv.second);
     else if (k == "kv_fmt") c.kv_fp8 = nb::cast<int>(kv.second) != 0;
-    else if (k == "arena_mib") c.arena_mib = (size_t)nb::cast<int>(kv.second);
+    else if (k == "arena_mib") {
+      const int am = nb::cast<int>(kv.second);
+      if (am < 1 || am > (1 << 20)) throw std::runtime_error("arena_mib must be in 1..1048576");  // review 3 (q10 M3): a negative value wrapped to a huge size_t
+      c.arena_mib = (size_t)am;
+    }
     else if (k == "moe_mode") c.moe_mode = nb::cast<int>(kv.second);
     else if (k == "draft_vocab") draft_vocab = nb::cast<int>(kv.second);
-    else throw std::runtime_error("unknown engine option '" + k + "' (max_seq, kv_fmt, arena_mib, moe_mode, draft_vocab)");
+    else if (k == "slots") n_slots = nb::cast<int>(kv.second);
+    else if (k == "slot_ctx") slot_ctx = nb::cast<int>(kv.second);
+    else if (k == "decode_per_chunk") dpc = nb::cast<int>(kv.second);
+    else if (k == "compute_chunk") cchunk = nb::cast<int>(kv.second);
+    else if (k == "pf_jump") pfj = nb::cast<int>(kv.second);
+    else if (k == "pf_overlap") pfo = nb::cast<int>(kv.second);
+    else if (k == "decode_share") share = nb::cast<double>(kv.second);  // review 2 (M2)
+    else if (k == "decode_share_free") share_free = nb::cast<double>(kv.second);
+    else if (k == "grow_reserve") grow = nb::cast<int>(kv.second);      // review 2 (H2)
+    else if (k == "no_move") nomove = nb::cast<int>(kv.second) != 0;    // review 2 (H2) test seam
+    else if (k == "vocab_valid") vocab_valid = nb::cast<int>(kv.second);
+    else if (ngram_opt(c, k, kv.second)) {  // PLE offload
+    } else throw std::runtime_error("unknown engine option '" + k + "' (max_seq, kv_fmt, arena_mib, moe_mode, draft_vocab, vocab_valid, slots, slot_ctx, decode_per_chunk, decode_share, decode_share_free, grow_reserve, compute_chunk, pf_jump, pf_overlap, ngram_*)");
   }
+  if (c.kv_fp8) throw std::runtime_error("kv_fmt: FP8 K / V is not supported with the prefix cache and the slots (page stride, review 2 M4 / review 1 H1); use bf16 (kv_fmt 0)");
+  if (!(share >= 0.0 && share <= 8.0)) throw std::runtime_error("decode_share must be in [0, 8]");
+  if (grow < 64) throw std::runtime_error("grow_reserve must be >= 64");
   if (served < 128) throw std::runtime_error("max_seq must be >= 128");
+  if (n_slots > 1 && (slot_ctx < 256 || served < 192)) throw std::runtime_error("with several slots slot_ctx and max_seq must be >= 256 / 192");  // review 2 (M3)
+  if (n_slots < 1 || n_slots > q4m::Engine::kMaxSlots) throw std::runtime_error("slots must be 1 to 4");
+  if (slot_ctx < 128) throw std::runtime_error("slot_ctx must be >= 128");
   c.max_seq = served + kServeMargin;
   std::unique_ptr<q4m::Engine> e;
   {
     nb::gil_scoped_release rel;
     e = std::make_unique<q4m::Engine>(dir, c);
   }
+  if (n_slots > 1) {
+    nb::gil_scoped_release rel;
+    e->slots_init(n_slots, std::min(slot_ctx, served) + kServeMargin);
+    e->batch_warm(draft_vocab);  // the batched verify graphs of every slot mask (capture only)
+  }
+  e->set_vocab_valid(vocab_valid);  // review fixes (L4): the 243 reserved ids (untrained slots, no text) are never sampled
   auto* w = new ServeEngine(std::move(e));
   w->draft_vocab = draft_vocab;
+  w->dec_per_chunk = dpc;
+  w->compute_chunk = cchunk;
+  w->pf_jump = pfj;
+  w->pf_overlap = pfo;
+  w->dec_share = share;
+  w->dec_free = share_free;
+  w->grow_reserve = grow;
+  w->no_move = nomove;
   return w;
 }
 }  // namespace
 
 NB_MODULE(_dgxi_q4m, m) {
   m.doc() = "qwen4_moe engine: Q1 config + weights loader accounting, Q2 slow reference Engine";
+  // review fixes (M5): ServeEngine.start raises this (a RuntimeError subclass) when the engine cannot take work (shutting down, fatal); every other
+  // RuntimeError from start is a validation error
+  nb::exception<q4m::EngineUnavailable>(m, "EngineUnavailable", PyExc_RuntimeError);
   nb::class_<PyEngine>(m, "Engine")
-      .def(nb::init<const std::string&, std::vector<int>, bool, bool, bool, bool, int, bool, int, int>(), nb::arg("model_dir"),
+      .def(nb::init<const std::string&, std::vector<int>, bool, bool, bool, bool, int, bool, int, int, const nb::dict&>(), nb::arg("model_dir"),
            nb::arg("layers") = std::vector<int>{}, nb::arg("ple") = true, nb::arg("mtp") = true, nb::arg("experts") = true,
-           nb::arg("lm_head") = true, nb::arg("max_seq") = 8192, nb::arg("kv_fp8") = false, nb::arg("moe_mode") = 0, nb::arg("arena_mib") = 6144)
+           nb::arg("lm_head") = true, nb::arg("max_seq") = 8192, nb::arg("kv_fp8") = false, nb::arg("moe_mode") = 0, nb::arg("arena_mib") = 6144,
+           nb::arg("ngram") = nb::dict())
+      // ---- PLE n-gram offload gates (ple_q4m_stage.cpp)
+      .def("ngram_stats", [](PyEngine& p) { return ngram_stats_dict(*p.e); })
+      .def("ngram_clear_lru", [](PyEngine& p) { p.e->ple_clear_lru(); })
+      .def("ngram_reset_stats", [](PyEngine& p) { p.e->ple_reset_stats(); })
+      .def("ngram_inject", [](PyEngine& p, int kind, int skip) { p.e->ple_inject(kind, skip); }, nb::arg("kind"), nb::arg("skip") = 0)
+      .def("ngram_check", [](PyEngine& p) {
+        nb::gil_scoped_release rel;
+        p.e->ple_check_now();
+      })
+      .def("mem_info", [](PyEngine& p) {
+        const q4m::Engine::MemInfo mi = p.e->mem_info();
+        nb::dict d;
+        d["free"] = mi.free_b;
+        d["mem_available"] = mi.mem_available;
+        d["ple_mode"] = mi.ple_mode;
+        d["ple_resident_bytes"] = mi.ple_resident_bytes;
+        d["ple_host_bytes"] = mi.ple_host_bytes;
+        d["ple_pinned_bytes"] = mi.ple_pinned_bytes;
+        d["ple_device_bytes"] = mi.ple_device_bytes;
+        return d;
+      })
+      // ---- end PLE offload gates
       .def("reset", [](PyEngine& p) { p.e->reset(); })
       .def("mtp_reset", [](PyEngine& p) { p.e->mtp_reset(); })
       .def("pos", [](PyEngine& p) { return p.e->pos(); })
@@ -561,6 +734,71 @@ NB_MODULE(_dgxi_q4m, m) {
         return np16(v, {v.size()});
       })
       // ---- end Q8 ----
+      // ---- Q9 concurrency (slots.cpp, spec_batch.cpp): engine-level seams (the Runner drives the same calls)
+      .def("slots_init", [](PyEngine& p, int n, int cap) {
+        nb::gil_scoped_release rel;
+        p.e->slots_init(n, cap);
+      }, nb::arg("n"), nb::arg("cap_other"))
+      .def("slot_bind", [](PyEngine& p, int i) { p.e->slot_bind(i); }, nb::arg("slot"))
+      .def("n_slots", [](PyEngine& p) { return p.e->n_slots(); })
+      .def("slot_cap", [](PyEngine& p, int i) { return p.e->slot_cap(i); }, nb::arg("slot"))
+      .def("spec_begin_slot", [](PyEngine& p, int slot, I64 prompt, int k, float tau, bool graph, bool pdl, int max_new, std::vector<int> stop, int chunk,
+                                 float temperature, int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
+        auto o = mk_spec_opts(k, tau, graph, pdl, max_new, stop, chunk, temperature, top_k, top_p, min_p, rep, pres, freq, seed, draft_vocab);
+        nb::gil_scoped_release rel;
+        p.e->slot_bind(slot);
+        return (int64_t)p.e->spec_begin(vec64(prompt), o);
+      }, nb::arg("slot"), nb::arg("prompt"), nb::arg("k") = -1, nb::arg("tau") = 0.f, nb::arg("graph") = true, nb::arg("pdl") = true, nb::arg("max_new") = 256,
+         nb::arg("stop") = std::vector<int>{}, nb::arg("chunk") = 1024, nb::arg("temperature") = 0.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f,
+         nb::arg("min_p") = 0.f, nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f,
+         nb::arg("seed") = (uint64_t)0, nb::arg("draft_vocab") = 65536)
+      .def("spec_cycle_slot", [](PyEngine& p, int slot) {
+        std::vector<int32_t> r;
+        {
+          nb::gil_scoped_release rel;
+          p.e->slot_bind(slot);
+          r = p.e->spec_cycle();
+        }
+        return make_np<int32_t>(r.data(), {r.size()});
+      }, nb::arg("slot"))
+      .def("spec_cycle_batch", [](PyEngine& p, std::vector<int> slots) {
+        std::vector<std::vector<int32_t>> out;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_cycle_batch(slots, out);
+        }
+        nb::list l;
+        for (auto& v : out) l.append(make_np<int32_t>(v.data(), {v.size()}));
+        return l;
+      }, nb::arg("slots"))
+      .def("spec_done_slot", [](PyEngine& p, int slot) {
+        p.e->slot_bind(slot);
+        return p.e->spec_done();
+      }, nb::arg("slot"))
+      .def("spec_end_slot", [](PyEngine& p, int slot) {
+        nb::gil_scoped_release rel;
+        p.e->slot_bind(slot);
+        return (int64_t)p.e->spec_end();
+      }, nb::arg("slot"))
+      .def("spec_stats_slot", [](PyEngine& p, int slot) {
+        nb::gil_scoped_release rel;
+        p.e->slot_bind(slot);
+        return p.e->spec_stats();
+      }, nb::arg("slot"))
+      .def("state_digest_slot", [](PyEngine& p, int slot, int rows) {
+        nb::gil_scoped_release rel;
+        p.e->slot_bind(slot);
+        uint64_t d[4];
+        p.e->state_digest(rows, d);
+        return std::vector<uint64_t>{d[0], d[1], d[2], d[3]};
+      }, nb::arg("slot"), nb::arg("rows"))
+      .def("batch_stats", [](PyEngine& p) { return p.e->batch_stats(); })
+      .def("batch_warm", [](PyEngine& p, int nd) {
+        nb::gil_scoped_release rel;
+        p.e->batch_warm(nd);
+      }, nb::arg("nd") = 65536)
+      .def("slot_bytes", [](PyEngine& p, int cap) { return p.e->slot_bytes(cap); }, nb::arg("cap"))
+      // ---- end Q9 ----
       .def("load_ok", [](PyEngine& p) { return p.e->load_report().ok(); });
   // ---- Q7 serving (session.cpp) ----
   nb::class_<q4m::Session>(m, "Session")
@@ -614,11 +852,27 @@ NB_MODULE(_dgxi_q4m, m) {
           for (int i = 0; i < 4; ++i) dg.append(st.digest[i]);
           d["digest"] = dg;
         }
+        if (st.has_end_digest) {
+          nb::list dg;
+          for (int i = 0; i < 4; ++i) dg.append(st.end_digest[i]);
+          d["end_digest"] = dg;
+          d["end_rows"] = st.end_rows;
+        }
+        d["moves"] = st.moves;
+        d["start_slot"] = st.start_slot;
         // ---- end Q8
         d["queue_ms"] = st.queue_ms;
         d["ttft_ms"] = st.ttft_ms;
         d["decode_ms"] = st.decode_ms;
         d["prefill_ms"] = st.prefill_ms;
+        // ---- Q9 concurrency
+        d["slot"] = st.slot;
+        d["peak_active"] = st.peak_active;
+        d["solo_cycles"] = st.solo_cycles;
+        d["batch_cycles"] = st.batch_cycles;
+        d["prefill_chunks"] = st.prefill_chunks;
+        d["prefill_wait_ms"] = st.prefill_wait_ms;
+        // ---- end Q9
         d["cycles"] = st.cycles;
         d["emitted"] = st.emitted;
         nb::list hist, acc, tries;
@@ -636,11 +890,12 @@ NB_MODULE(_dgxi_q4m, m) {
       .def_static("load", &serve_load, nb::arg("model_dir"), nb::arg("opts") = nb::dict(), nb::rv_policy::take_ownership)
       .def("start", [](ServeEngine& w, I32 t, int max_new, std::vector<int32_t> stop, bool spec, int spec_k, std::optional<bool> graph, float temperature,
                        int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, bool use_cache, std::vector<int> snap_at,
-                       int logprobs, bool digest) {
-        (void)spec;
+                       int logprobs, bool digest, int slot) {
+        if (!spec) throw std::runtime_error("start: spec=False (plain decoding) is not supported: the engine always decodes speculatively");  // review 3 (q10 M3): it was silently ignored
         q4m::GenRequest r;
         r.snap_at = std::move(snap_at);  // Q8: floored to the chunk grid by the Runner
         r.digest = digest;
+        r.slot_hint = slot;  // Q9
         r.logprobs = logprobs;
         r.prompt.assign(t.data(), t.data() + t.size());
         r.max_new = max_new;
@@ -654,8 +909,45 @@ NB_MODULE(_dgxi_q4m, m) {
       }, nb::arg("tokens"), nb::arg("max_new"), nb::arg("stop") = std::vector<int32_t>{}, nb::arg("spec") = true, nb::arg("spec_k") = -1,
          nb::arg("graph") = nb::none(), nb::arg("temperature") = 0.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f,
          nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0,
-         nb::arg("use_cache") = true, nb::arg("snap_at") = std::vector<int>{}, nb::arg("logprobs") = -1, nb::arg("digest") = false)
+         nb::arg("use_cache") = true, nb::arg("snap_at") = std::vector<int>{}, nb::arg("logprobs") = -1, nb::arg("digest") = false, nb::arg("slot") = -1)
       .def("depth", [](ServeEngine& w) { return w.runner ? w.runner->depth() : 0; })
+      // ---- Q9 concurrency
+      .def("active", [](ServeEngine& w) { return w.runner ? w.runner->active() : 0; })
+      .def("n_slots", [](ServeEngine& w) { return w.e->n_slots(); })
+      .def("slot_info", [](ServeEngine& w) {
+        nb::list l;
+        if (w.runner)
+          for (const auto& s : w.runner->slot_info()) {
+            nb::dict d;
+            d["cap"] = s.cap;
+            d["busy"] = s.busy;
+            d["rows"] = s.rows;
+            l.append(d);
+          }
+        return l;
+      })
+      .def("set_decode_share", [](ServeEngine& w, double f) { w.dec_share = f; w.run().set_decode_share(f); }, nb::arg("f"))
+      .def("set_decode_share_free", [](ServeEngine& w, double s) { w.dec_free = s; w.run().set_decode_share_free(s); }, nb::arg("s"))
+      .def("set_no_move", [](ServeEngine& w, bool on) { w.no_move = on; w.run().set_no_move(on); }, nb::arg("on"))
+      .def("inject_fault", [](ServeEngine& w, const std::string& kind, int count, int arg) { w.run().inject_fault(kind, count, arg); },
+           nb::arg("kind"), nb::arg("count") = 1, nb::arg("arg") = -1)  // review 3: test seam (claim / cow_alloc / snap_alloc / batch_slot)
+      .def("set_decode_per_chunk", [](ServeEngine& w, int m) { w.dec_per_chunk = m; w.run().set_decode_per_chunk(m); }, nb::arg("m"))
+      .def("set_sel_short", [](ServeEngine& w, bool on) { w.e->set_sel_short(on); }, nb::arg("on"))
+      .def("set_compute_chunk", [](ServeEngine& w, int m) { w.compute_chunk = m; w.run().set_compute_chunk(m); }, nb::arg("m"))
+      .def("batch_stats", [](ServeEngine& w) { return w.runner ? w.runner->batch_stats() : std::map<std::string, double>(); })  // review 2 (H6)
+      .def("slot_bytes", [](ServeEngine& w, int cap) { return w.e->slot_bytes(cap); }, nb::arg("cap"))
+      // ---- end Q9
+      // ---- review fixes (M1): "" while healthy, else the message of the sticky CUDA error that latched the Runner; fault_inject needs DGXI_Q4M_FAULT_INJECT=1
+      .def("fatal", [](ServeEngine& w) { return w.runner && w.runner->fatal() ? w.runner->fatal_message() : std::string(); })
+      .def("fault_inject", [](ServeEngine& w) {
+        auto s = w.run().control(2);
+        nb::gil_scoped_release rel;
+        std::vector<int32_t> out;
+        while (s->poll(out, 1000) != q4m::SESS_DONE) {
+        }
+        return s->finish_reason() == "error" ? s->error() : std::string();
+      })
+      // ---- end review fixes
       .def("cache_stats", [](ServeEngine& w) {  // Q8: /dgxi/cache
         const q4m::CacheStats c = w.run().cache_stats();
         nb::dict d;
@@ -677,6 +969,8 @@ NB_MODULE(_dgxi_q4m, m) {
         d["invalidated"] = c.invalidated;
         d["protect_drops"] = c.protect_drops;
         d["skipped"] = c.skipped;
+        d["batch_isolated"] = c.batch_isolated;
+        d["inj_fired"] = c.inj_fired;
         d["checkpoints"] = c.checkpoints;
         d["verify_ok"] = c.verify_ok;
         d["verify_fail"] = c.verify_fail;
@@ -684,6 +978,11 @@ NB_MODULE(_dgxi_q4m, m) {
         d["cow_bytes"] = c.cow_bytes;
         d["restore_pages"] = c.restore_pages;
         d["restore_bytes"] = c.restore_bytes;
+        d["leaves_checks"] = c.leaves_checks;  // review fixes (M6)
+        d["leaves_mismatch"] = c.leaves_mismatch;
+        d["leaves_runs"] = c.leaves_runs;
+        d["leaves_ms"] = c.leaves_ms;
+        d["leaves_naive_ms"] = c.leaves_naive_ms;
         nb::list li;
         for (const auto& e : c.list) {
           nb::dict x;
@@ -733,19 +1032,82 @@ NB_MODULE(_dgxi_q4m, m) {
         d["total"] = mi.total_b;
         d["mem_available"] = mi.mem_available;
         d["max_seq"] = w.e->max_seq();
+        d["slots"] = w.e->n_slots();  // Q9
         d["kv_fp8"] = w.e->kv_fp8();
+        d["ple_mode"] = mi.ple_mode;  // PLE offload: where the n-gram table lives
+        d["ple_resident_bytes"] = mi.ple_resident_bytes;
+        d["ple_host_bytes"] = mi.ple_host_bytes;
+        d["ple_pinned_bytes"] = mi.ple_pinned_bytes;
+        d["ple_device_bytes"] = mi.ple_device_bytes;
         return d;
       })
+      .def("ngram_stats", [](ServeEngine& w) { return ngram_stats_dict(*w.e); })  // PLE offload
+      .def("ngram_clear_lru", [](ServeEngine& w) { w.e->ple_clear_lru(); })
+      .def("ngram_reset_stats", [](ServeEngine& w) { w.e->ple_reset_stats(); })
+      .def("ngram_inject", [](ServeEngine& w, int kind, int skip) { w.e->ple_inject(kind, skip); }, nb::arg("kind"), nb::arg("skip") = 0)
       .def("shutdown", [](ServeEngine& w) {
+        // review 2 (C1): under the GIL no other thread sees a half-destroyed Runner, and none can build a second one on the engine; only the join runs without it
+        w.closed = true;
+        std::unique_ptr<q4m::Runner> old = std::move(w.runner);
         nb::gil_scoped_release rel;
-        w.runner.reset();
+        old.reset();
       });
   {
     nb::dict r;
     r["draft_vocab"] = 65536;
+    r["slots"] = 4;            // Q9: resident sequences (max active requests); slot 0 has the full max_seq, the others slot_ctx
+    r["slot_ctx"] = 131072;
+    r["decode_per_chunk"] = 2;
+    r["compute_chunk"] = 4096;  // Q9b: rows computed per prefill step (snapshots stay on the 1024-row grid); 1024 = the Q9 behaviour
     m.attr("RECOMMENDED_OPTS") = r;
   }
   // ---- end Q7 ----
+  // ---- LX (1M context) begin: synthetic-data gate seams (csrc/engine_q4m/lx_check.cu)
+  m.def("lx_select_check", [](int N, int T, uint32_t seed, int mode, int pf_min_nb) {
+    std::map<std::string, double> r;
+    {
+      nb::gil_scoped_release rel;
+      r = q4m::lx_select_check(N, T, seed, mode, pf_min_nb);
+    }
+    nb::dict d;
+    for (auto& kv : r) d[kv.first.c_str()] = kv.second;
+    return d;
+  }, nb::arg("N"), nb::arg("T") = 8, nb::arg("seed") = 1, nb::arg("mode") = 0, nb::arg("pf_min_nb") = 513);
+  m.def("lx_attn_check", [](int N, int T, uint32_t seed) {
+    std::map<std::string, double> r;
+    {
+      nb::gil_scoped_release rel;
+      r = q4m::lx_attn_check(N, T, seed);
+    }
+    nb::dict d;
+    for (auto& kv : r) d[kv.first.c_str()] = kv.second;
+    return d;
+  }, nb::arg("N"), nb::arg("T") = 64, nb::arg("seed") = 1);
+  m.def("lx_tracked", []() {  // live recorded DeviceBuffer bytes by tag (device and pinned host)
+    std::map<std::string, size_t> by;
+    size_t dev = 0, host = 0;
+    for (auto& r : devmem_live()) {
+      by[r.tag + (r.host ? "/host" : "")] += r.bytes;
+      (r.host ? host : dev) += r.bytes;
+    }
+    nb::dict d, t;
+    for (auto& kv : by) t[kv.first.c_str()] = kv.second;
+    d["device"] = dev;
+    d["host"] = host;
+    d["by_tag"] = t;
+    return d;
+  });
+  // ---- LX end
+  m.def("cuda_error_is_sticky", [](int e) { return q4m::cuda_error_is_sticky(e); }, nb::arg("cuda_error"));  // review fixes (M1): the Runner's latch classification
+  // PLE offload memory audit: live DeviceBuffer / pinned staging allocations of this process, [(tag, bytes, host)], largest first.
+  m.def("device_allocs", [](size_t min_bytes) {
+    std::vector<DevMemRec> v = devmem_live();
+    std::sort(v.begin(), v.end(), [](const DevMemRec& a, const DevMemRec& b) { return a.bytes > b.bytes; });
+    nb::list out;
+    for (auto& r : v)
+      if (r.bytes >= min_bytes) out.append(nb::make_tuple(r.tag, r.bytes, r.host));
+    return out;
+  }, nb::arg("min_bytes") = 0);
   m.def("config", &config_dict, nb::arg("model_dir"));
   m.def("check_load", &check_load, nb::arg("model_dir"), nb::arg("layers") = std::vector<int>{}, nb::arg("ple") = true,
         nb::arg("lm_head") = true, nb::arg("mtp") = true, nb::arg("experts") = true, nb::arg("verify") = true);

@@ -9,7 +9,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from server.convert import (BadRequest, PayloadTooLarge, build_prompt, check_prompt, max_new_of, openai_messages,
-                            openai_tool_spec, resolve_sampling, stop_ids_of, stop_strings_of, template_kwargs,
+                            openai_tool_spec, resolve_sampling, run_cpu, ServerBusy, stop_ids_of, stop_strings_of, template_kwargs,
                             thinking_kwargs)
 from server.engine import NotReady, Overloaded
 from server.gen import Gen, GenStreamingResponse, coalesce
@@ -18,6 +18,8 @@ PING_S = 10.0  # SSE comment keep-alive while queued or prefilling (a cold 128K 
 
 
 def oai_error(status, msg, typ="invalid_request_error", code=None, param=None):
+    if status == 503 and typ == "invalid_request_error":  # admission refused (qwen4_moe, engine_q4m.ServerBusy)
+        typ = "overloaded_error"
     return JSONResponse({"error": {"message": msg, "type": typ, "param": param, "code": code}}, status_code=status)
 
 
@@ -95,23 +97,36 @@ def include_usage_of(body):
 async def read_json_body(request):
     """The request body as a JSON object. H1/C8: capped at cfg.max_body_bytes (413), checked on Content-Length and on the
     bytes actually received (chunked bodies), before anything is parsed."""
-    limit = getattr(request.app.state.cfg, "max_body_bytes", 0)
-    cl = request.headers.get("content-length")
-    if limit and cl and cl.isdigit() and int(cl) > limit:
-        raise PayloadTooLarge(f"the request body is larger than the {limit} byte limit", code="request_too_large")
-    chunks, n = [], 0
+    adm = getattr(request.app.state.host, "admission", None)
+    if adm is not None:  # qwen4_moe: a full queue refuses before the body is read and parsed (review fixes, M2)
+        adm.check()
+        adm.reading += 1  # review 3 (q10 M7): a body being received counts against the queue (N clients could buffer N x max-body-mib unseen)
     try:
-        async for c in request.stream():
-            n += len(c)
-            if limit and n > limit:
-                raise PayloadTooLarge(f"the request body is larger than the {limit} byte limit", code="request_too_large")
-            chunks.append(c)
-    except ClientDisconnect:  # the client went away mid-upload: nobody reads the answer, but it must not be a 500
-        raise BadRequest("client disconnected")
-    try:
-        body = json.loads(b"".join(chunks))
-    except Exception:  # noqa: BLE001
-        raise BadRequest("the request body is not valid JSON")
+        limit = getattr(request.app.state.cfg, "max_body_bytes", 0)
+        cl = request.headers.get("content-length")
+        if limit and cl and cl.isdigit() and int(cl) > limit:
+            raise PayloadTooLarge(f"the request body is larger than the {limit} byte limit", code="request_too_large")
+        chunks, n = [], 0
+        try:
+            async for c in request.stream():
+                n += len(c)
+                if limit and n > limit:
+                    raise PayloadTooLarge(f"the request body is larger than the {limit} byte limit", code="request_too_large")
+                chunks.append(c)
+        except ClientDisconnect:  # the client went away mid-upload: nobody reads the answer, but it must not be a 500
+            raise BadRequest("client disconnected")
+        raw = b"".join(chunks)
+        del chunks
+        try:
+            if adm is not None and len(raw) > (1 << 20):  # qwen4_moe: parsing up to 64 MiB of JSON must not stall /health and the SSE pings of other requests
+                body = await asyncio.to_thread(json.loads, raw)
+            else:
+                body = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            raise BadRequest("the request body is not valid JSON")
+    finally:
+        if adm is not None:
+            adm.reading -= 1
     if not isinstance(body, dict):
         raise BadRequest("the request body must be a JSON object")
     return body
@@ -150,8 +165,10 @@ async def chat_completions(request):
         if tspec.forced_prefix:
             kw["enable_thinking"] = False
         try:  # H1/C8: Jinja2 + tokenization of a 100K+ token prompt must not stall the event loop (SSE, pings, /health)
-            _, ids, start_reasoning = await asyncio.to_thread(build_prompt, tmpl, messages, tools=tspec.tools,
-                                                              suffix=tspec.forced_prefix, **kw)
+            _, ids, start_reasoning = await run_cpu(app.host, build_prompt, tmpl, messages, tools=tspec.tools,
+                                                    suffix=tspec.forced_prefix, **kw)
+        except ServerBusy:  # admission refused (qwen4_moe): not a template error
+            raise
         except ValueError as ex:
             raise BadRequest(f"chat template: {ex}")
         P = len(ids)
@@ -261,7 +278,7 @@ async def completions(request):
         if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
             prompt = prompt[0]
         if isinstance(prompt, str):
-            ids = await asyncio.to_thread(tok.encode, prompt)
+            ids = await run_cpu(app.host, tok.encode, prompt)
         elif isinstance(prompt, list) and all(isinstance(x, int) and not isinstance(x, bool) for x in prompt):
             # H1/B1: a token id outside the vocabulary is an out-of-range embedding-table read on the GPU
             vocab = tok.tk.get_vocab_size()

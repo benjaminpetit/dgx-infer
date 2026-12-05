@@ -205,10 +205,15 @@ class Gen:
             src += f",cow={st['cow_bytes'] / 2**20:.0f}MB"
         if self.logprobs is not None:
             src += f",logprobs={self.logprobs}"
+        conc = ""  # ---- Q9 concurrency: slot, how many requests were active at most, cycles run alone / batched, wait for the first prefill chunk
+        if st.get("slot", -1) is not None and st.get("slot", -1) >= 0:
+            conc = (f" slot={st['slot']} active<={st.get('peak_active', 0)} cycles={st.get('solo_cycles', 0)}solo+{st.get('batch_cycles', 0)}batch"
+                    f" pf_wait={st.get('prefill_wait_ms', 0):.0f}ms pf_chunks={st.get('prefill_chunks', 0)}")
+        # ---- end Q9
         log.info("%s P=%d cached=%d(%s) completion=%d ttft_engine=%.0fms ttft_http=%.0fms queue=%.0fms decode=%.1f tok/s "
-                 "tok/cycle=%.2f finish=%s%s%s", self.api, self.P, st.get("cached_tokens", 0) or 0, src, n, st.get("ttft_ms", 0) or 0,
+                 "tok/cycle=%.2f finish=%s%s%s%s", self.api, self.P, st.get("cached_tokens", 0) or 0, src, n, st.get("ttft_ms", 0) or 0,
                  http_ttft, st.get("queue_ms", 0) or 0, tps, tpc, self.finish,
-                 f" tool_calls={self.pipe.tool_calls}" if self.pipe.tool_calls else "", f" error={self.error}" if self.error else "")
+                 f" tool_calls={self.pipe.tool_calls}" if self.pipe.tool_calls else "", f" error={self.error}" if self.error else "", conc)
 
 
 class GenStreamingResponse(StreamingResponse):

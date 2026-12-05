@@ -7,11 +7,27 @@
 # the served model name defaults to Qwen4-35B-A3B. Tokenizer: tokenizer-compat/tokenizer.json of the model directory (no tiktoken or
 # trust_remote_code at runtime); chat protocol: the checkpoint's segment encoder, ported (server/template_q4m.py).
 # Options as in compose.yml: DGXI_API_KEY, DGXI_MODEL_DIR (default ${HOME}/models/qwen4-35b-a3b-nvfp4-lil), DGXI_PORT, DGXI_BIND.
-# Q7 (docs/qwen4_results.md "Q7 serving"): 131072 tokens of context (the longest prefill measured in Q4 is 128K; the model has 1M positions), bf16 k / v
-# cache (the FP8 band has a near miss), no PLE n-gram options (--ngram-table is rejected for this model: the table is resident). Generation = Q4 fast
+# Deployed layout (review 2 docs): 524288 tokens of context (--max-seq 524288; the model has 1M positions), bf16 k / v cache (FP8 K / V is refused for this model),
+# the PLE n-gram table on the NVMe sidecar (--ngram-table disk, below; the engine's own default is resident), 4 slots (slot 0 = the whole context, slots 1-3 = 131072 rows). Generation = Q4 fast
 # prefill + Q5 speculative decoding (auto-K); the multi-entry prefix cache (Q8) serves follow-up turns, its budget defaults to the memory left after the 4 GiB
 # reserve (--cache-gib N sets it, --cache-gib 0 / --no-cache turns the cache off).
+# Network exposure (review fixes M2, owner decision kept): the port is published on ${DGXI_BIND:-0.0.0.0}, i.e. on the LAN, and DGXI_API_KEY defaults to
+# empty, i.e. no authentication. Set DGXI_BIND=127.0.0.1 to publish on the host's loopback only, and DGXI_API_KEY=... to require a key (x-api-key or
+# Authorization: Bearer) on /v1/* and /dgxi/*; /health stays open. Without a key the server logs a warning at startup, and `x-dgxi-debug: 1` (generated
+# token ids and engine stats) is open to every caller that can reach the port. DGXI_TOK_CONCURRENCY (default 2) bounds the concurrent prompt
+# tokenisations; a request is refused with 503 / 529 (before any tokenisation) when queued + running + being prepared requests reach --max-queue.
+# Fatal engine error (review fixes M1): after a sticky CUDA error (illegal address, ECC, Xid reset) the engine latches, /health returns 500 and, after
+# DGXI_FATAL_EXIT_S seconds (default 10), the server exits with status 70; Docker does not restart an unhealthy container, but `restart: unless-stopped`
+# restarts an exited one.
 # Take the old service down first (same container name, same port): docker compose -f docker/compose.yml down
+# PLE n-gram table on disk (docs/qwen4_results.md "PLE n-gram table offload"; default stays resident = unchanged speed and bits): frees about 19 GiB. Build the
+# 19.7 GiB sidecar once (not into the read-only model mount, about 22 GiB of free disk; a fresh build verifies itself against the checkpoint):
+#   docker run --rm --entrypoint /opt/dgxi/ngram_sidecar_q4m -v ${DGXI_MODEL_DIR}:/model:ro -v ${HOME}/dgxi-ngram-q4m:/ngram dgxi:q4m \
+#       build --model /model --out /ngram/ple_q4m.sidecar
+# then add the volume "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro" below and to `command`:
+#   "--ngram-table", "disk", "--ngram-sidecar", "/ngram/ple_q4m.sidecar"
+# (shadow = resident + compare, for validation; --ngram-threads 128, --ngram-lru-mib 128, --ngram-early 1). Stats: GET /dgxi/ngram (and "ngram" in /dgxi/cache).
+# The sidecar directory must be a local ext4 / xfs bind mount (O_DIRECT; not tmpfs / overlayfs).
 services:
   dgxi:
     build: {context: .., dockerfile: docker/Dockerfile.server.q4m}
@@ -21,10 +37,15 @@ services:
     ports: ["${DGXI_BIND:-0.0.0.0}:${DGXI_PORT:-8000}:8000"]
     ipc: host
     ulimits: {memlock: -1}
-    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil}:/model:ro"]
-    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}"]
+    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}"]
+    # LX: --max-seq up to 1,048,576 is allowed by the launcher (docs/qwen4_results.md "LX"; 524288 is what is served). server.launch_q4m raises the shared --max-seq cap (262144) for this model. arena_mib 1024
+    # (the drafter's Q2 reference row needs far less than the default 6 GiB at 1M), bf16 KV. The prefix-cache budget is automatic: MemAvailable after warm-up
+    # minus 16 GiB above 131072 (server/engine_q4m.py); add "--cache-gib", "N" to fix it.
+    entrypoint: ["python3", "-m", "server.launch_q4m"]
     command: ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests",
-              "--max-seq", "131072", "--kv-fmt", "bf16"]
+              "--max-seq", "524288", "--kv-fmt", "bf16", "--max-body-mib", "64", "--opts", "{\"arena_mib\":1024}",
+              "--ngram-table", "disk", "--ngram-sidecar", "/ngram/ple_q4m.sidecar"]
     deploy: {resources: {reservations: {devices: [{driver: nvidia, count: all, capabilities: [gpu]}]}}}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]

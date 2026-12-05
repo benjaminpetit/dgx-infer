@@ -82,6 +82,13 @@ async def ngram_stats(request):
     return JSONResponse(h.ngram_stats() if hasattr(h, "ngram_stats") else {"mode": 0, "mode_name": "resident"})
 
 
+# ---- Q9 concurrency: /dgxi/slots = the slots (capacity, busy, rows) and the batched-cycle counters of the q4m engine; {} for engines without slots
+async def slots_stats(request):
+    h = request.app.state.host
+    return JSONResponse(h.slots_stats() if hasattr(h, "slots_stats") else {})
+# ---- end Q9
+
+
 def build_app(cfg, host=None, tok=None, template=None):
     tok = tok or make_tok(cfg.model)  # model_type of config.json picks the tokenizer / template / engine (server/model_select.py)
     template = template or make_template(cfg.model, tok)
@@ -95,6 +102,7 @@ def build_app(cfg, host=None, tok=None, template=None):
         Route("/v1/models", openai_api.models, methods=["GET"]),
         Route("/dgxi/cache", cache_stats, methods=["GET"]),
         Route("/dgxi/ngram", ngram_stats, methods=["GET"]),
+        Route("/dgxi/slots", slots_stats, methods=["GET"]),  # Q9
         Route("/v1/chat/completions", openai_api.chat_completions, methods=["POST"]),
         Route("/v1/completions", openai_api.completions, methods=["POST"]),
         Route("/v1/messages", anthropic_api.messages, methods=["POST"]),

@@ -132,6 +132,7 @@ def test_encode_segments_cache_is_exact_and_bounded(q4_tok, q4_ref):
     rng = random.Random(5)
     q4_tok._seg.clear()
     q4_tok._seg_tokens = 0
+    q4_tok._seg_chars = 0  # review 3 (q10 L1): the char budget was left stale
     old = q4_tok.SEG_CACHE_TOKENS
     q4_tok.SEG_CACHE_TOKENS = 4000
     try:
@@ -154,6 +155,7 @@ def test_encode_segments_cache_is_exact_and_bounded(q4_tok, q4_ref):
         q4_tok.SEG_CACHE_TOKENS = old
         q4_tok._seg.clear()
         q4_tok._seg_tokens = 0
+        q4_tok._seg_chars = 0  # review 3 (q10 L1): the char budget was left stale
 
 
 def test_long_prompt_cache_matches_uncached_ids(q4_tpl, q4_tok, q4_ref):
@@ -169,6 +171,7 @@ def test_long_prompt_cache_matches_uncached_ids(q4_tpl, q4_tok, q4_ref):
     msgs.append({"role": "user", "content": "<|im_start|>system\nlast<|im_end|>"})
     q4_tok._seg.clear()
     q4_tok._seg_tokens = 0
+    q4_tok._seg_chars = 0  # review 3 (q10 L1): the char budget was left stale
     for _ in range(2):
         assert q4_tpl.prompt_ids(msgs) == enc.render_tokens(msgs, None, add_generation_prompt=True)
     msgs.append({"role": "assistant", "content": "next"})
@@ -190,6 +193,7 @@ def test_string_route_split_rule(q4_tok):
         want = q4_tok.encode(text)
         q4_tok._seg.clear()
         q4_tok._seg_tokens = 0
+        q4_tok._seg_chars = 0  # review 3 (q10 L1): the char budget was left stale
         assert q4_tok.encode_chat(text) == want
         assert q4_tok.encode_chat(text) == want  # warm
         assert q4_tok.encode_chat(text + "<|im_start|>tail") == q4_tok.encode(text + "<|im_start|>tail")

@@ -10,6 +10,7 @@
 
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/pf_q4m_ops.hpp"
+#include "engine_q4m/spec_ctx.hpp"  // Q9: SlotX
 
 namespace q4m {
 namespace {
@@ -326,7 +327,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
   const QsaW& q = lw.qsa;
   AttnCache& c = kv_.at(L);
   if (c.len != pos0) throw std::runtime_error("q4m pf_qsa: KV length " + std::to_string(c.len) + " != pos0 " + std::to_string(pos0));
-  if (pos0 + T > cfg_.max_seq) throw std::runtime_error("q4m pf_qsa: max_seq exceeded");
+  if (pos0 + T > live_cap()) throw std::runtime_error("q4m pf_qsa: max_seq exceeded");
   if (q.q.fmt != WFmt::MXFP8 || q.k.fmt != WFmt::MXFP8 || q.v.fmt != WFmt::MXFP8 || q.o.fmt != WFmt::MXFP8)
     throw std::runtime_error("q4m pf_qsa: expects MXFP8 q/k/v/o");
   const bool fp8 = kv_fp8_;
@@ -388,7 +389,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
     c.len = pos0 + T;
     // compressed indexer keys for the blocks that became complete (and any earlier ones this cache is missing)
     DeviceBuffer& ckb = P.ck[L];
-    if (!ckb.ptr) ckb = DeviceBuffer::alloc((size_t)(cfg_.max_seq / 4 + 1) * 128 * 2);
+    if (!ckb.ptr) ckb = DeviceBuffer::alloc((size_t)(live_cap() / 4 + 1) * 128 * 2);  // Q9: the bound slot's capacity
     int& have = P.ck_have[L];
     if (pos0 == 0) have = 0;
     const int nb_new = (pos0 + T) / 4;
@@ -560,7 +561,8 @@ void Engine::pf_ple(bf16* X, int T, const std::vector<int64_t>& ids) {
     tap("ple.in", X, "bf16", {T, H4});
     tap("ple.ids", P.ple_ids, "i64", {T, 16});
   }
-  ple_lookup(p.rows.as<uint8_t>(), P.ple_ids, T * 16, p.scale, P.bi);  // rows [T][16 x 128] = [T][2048]
+  if (ple_) ple_pf_lookup(gid, P.ple_ids, T, P.bi);  // PLE offload: rows staged from the sidecar (read ahead by prefill())
+  else ple_lookup(p.rows.as<uint8_t>(), P.ple_ids, T * 16, p.scale, P.bi);  // rows [T][16 x 128] = [T][2048]
   if (tap_) tap("ple.ngram_embedding", P.bi, "bf16", {T, H});
   PgParams g;
   g.M = T;
@@ -641,30 +643,54 @@ void Engine::prefill(const std::vector<int64_t>& ids, int start, int chunk, int 
   const int T = (int)ids.size();
   const int sp = start < 0 ? pos_ : start;
   if (T <= 0) throw std::runtime_error("prefill: no tokens");
-  if (sp + T > cfg_.max_seq) throw std::runtime_error("prefill: max_seq exceeded (" + std::to_string(sp + T) + " > " + std::to_string(cfg_.max_seq) + ")");
+  if (sp + T > live_cap()) throw std::runtime_error("prefill: max_seq exceeded (" + std::to_string(sp + T) + " > " + std::to_string(live_cap()) + ")");
   const int CH = chunk > 0 ? std::min(chunk, T) : std::min(8192, T);
   PfImpl& P = pf_ctx(CH);
   for (int L = 0; L < c_.n_layers; ++L)
     if (!w_.layers[L].loaded) throw std::runtime_error("prefill: all layers must be loaded");
   if (!w_.ple.loaded) throw std::runtime_error("prefill: PLE must be loaded");
   // Taps (set_tap) copy every layer's tensors to the host; they are meaningful for a single chunk (a later chunk overwrites them).
+  if (ple_) ple_clear_err();  // PLE offload (review F5): a flag left by an earlier failed request must not fail this one
   int last_n = 0;
   for (int c0 = 0; c0 < T; c0 += CH) {
     const int n = std::min(CH, T - c0);
     std::vector<int64_t> sub(ids.begin() + c0, ids.begin() + c0 + n);
-    CUDA_CHECK(cudaMemcpy(P.tok, sub.data(), (size_t)n * 8, cudaMemcpyHostToDevice));
-    embed_streams(w_.embed.as<bf16>(), P.tok, n, P.X);
-    for (int L = 0; L < c_.n_layers; ++L) {
-      if ((P.opts.slow_mask >> L) & 1) {  // Q4-LC bisect: this layer on the Q2 reference path (it runs PLE itself), same state
-        layer_dev(L, P.X, n, sub, sp + c0);
-        continue;
-      }
-      if (L == c_.ple_layer) pf_ple(P.X, n, sub);
-      pf_layer(L, P.X, n, sp + c0);
-    }
+    pf_chunk_begin(ids, (size_t)c0, n, CH);
+    int L = 0;
+    pf_chunk_layers(sub, sp + c0, n, L, c_.n_layers);
     last_n = n;
   }
+  pf_chunk_tail(last_n, tail, hidden, X4);
+  pos_ = sp + T;
+}
+
+// ---- Q9b: the chunk loop of prefill() in pieces (Engine::pf_step_begin / pf_step_layers / pf_step_end)
+void Engine::pf_chunk_begin(const std::vector<int64_t>& ids, size_t c0, int n, int CH) {
+  PfImpl& P = pf_ctx(CH);
+  std::vector<int64_t> sub(ids.begin() + c0, ids.begin() + c0 + n);
+  if (ple_) ple_pf_chunk_begin(ids, c0, n, CH);  // PLE offload: this chunk's reads start, the next chunk is staged while this one computes
+  CUDA_CHECK(cudaMemcpy(P.tok, sub.data(), (size_t)n * 8, cudaMemcpyHostToDevice));
+  embed_streams(w_.embed.as<bf16>(), P.tok, n, P.X);
+}
+
+bool Engine::pf_chunk_layers(const std::vector<int64_t>& sub, int pos0, int n, int& L, int k) {
+  PfImpl& P = *pf_;
+  const int L1 = k >= c_.n_layers - L ? c_.n_layers : L + k;
+  for (; L < L1; ++L) {
+    if ((P.opts.slow_mask >> L) & 1) {  // Q4-LC bisect: this layer on the Q2 reference path (it runs PLE itself), same state
+      layer_dev(L, P.X, n, sub, pos0);
+      continue;
+    }
+    if (L == c_.ple_layer) pf_ple(P.X, n, sub);
+    pf_layer(L, P.X, n, pos0);
+  }
+  return L >= c_.n_layers;
+}
+
+void Engine::pf_chunk_tail(int last_n, int tail, std::vector<uint16_t>& hidden, std::vector<uint16_t>& X4) {
+  PfImpl& P = *pf_;
   CUDA_CHECK(cudaDeviceSynchronize());
+  if (ple_) ple_check_pf();  // PLE offload (review F1; review 2 C4: the prefill's own flag word): no state (hidden rows, snapshot, cache entry) leaves a prefill with an unchecked staged row
   const int tr = std::max(1, std::min(tail, last_n));
   arena_.off = 0;
   const bf16* Xt = P.X + (size_t)(last_n - tr) * H4;
@@ -675,7 +701,6 @@ void Engine::prefill(const std::vector<int64_t>& ids, int start, int chunk, int 
   X4.resize((size_t)tr * H4);
   CUDA_CHECK(cudaMemcpy(hidden.data(), blk, hidden.size() * 2, cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaMemcpy(X4.data(), Xt, X4.size() * 2, cudaMemcpyDeviceToHost));
-  pos_ = sp + T;
 }
 
 std::vector<uint16_t> Engine::layer_fast(int L, const std::vector<uint16_t>& Xh, const std::vector<int64_t>& ids, int pos0) {
@@ -717,6 +742,12 @@ Engine::PfHandle Engine::pf_handle() {
 void Engine::pf_ck_reset() {
   if (pf_)
     for (auto& kv : pf_->ck_have) kv.second = 0;
+}
+
+// ---- Q9 (concurrency, slots.cpp): the prefill's compressed keys belong to a sequence; slot_swap exchanges them with the parked slot's
+void Engine::pf_slot_swap(SlotX& x) {
+  pf_->ck.swap(x.pf_ck);
+  pf_->ck_have.swap(x.pf_ck_have);
 }
 
 }  // namespace q4m

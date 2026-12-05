@@ -63,22 +63,35 @@ __device__ __forceinline__ int pk(int k) { return k + (k >> 5) * 8; }  // padded
 __device__ __forceinline__ float lo_(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float hi_(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
 
-// 16 k of MXFP8 weights (16 B) with block scale pw against 16 smem bf16 (same order and expressions as dot_mxfp8_chunk)
-__device__ __forceinline__ float rdot_mxfp8(uint4 w, float pw, const bf16* xp, float acc) {
-  const uint4 x0 = *reinterpret_cast<const uint4*>(xp);
-  const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8);
-  const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+// 16 k of MXFP8 weights (16 B) with block scale pw against 16 smem bf16 of each of the T rows (same order and expressions as dot_mxfp8_chunk: per
+// element fma(x, f * pw, acc)); the weights are decoded and scaled once and the T fma chains run side by side
+template <int T>
+__device__ __forceinline__ void rdot_mxfp8_rows(uint4 w, float pw, const bf16* xb, int rowstride, int koff, float (&acc)[T]) {
   const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+  float wf[16];
 #pragma unroll
   for (int wi = 0; wi < 4; ++wi) {
     float f[4];
     e4m3x4(words[wi], f);
-    acc = fmaf(lo_(xw[2 * wi]), f[0] * pw, acc);
-    acc = fmaf(hi_(xw[2 * wi]), f[1] * pw, acc);
-    acc = fmaf(lo_(xw[2 * wi + 1]), f[2] * pw, acc);
-    acc = fmaf(hi_(xw[2 * wi + 1]), f[3] * pw, acc);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) wf[4 * wi + k] = f[k] * pw;
   }
-  return acc;
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    const bf16* xp = xb + (size_t)t * rowstride + koff;
+    const uint4 x0 = *reinterpret_cast<const uint4*>(xp);
+    const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8);
+    const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    float a = acc[t];
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+      a = fmaf(lo_(xw[2 * wi]), wf[4 * wi], a);
+      a = fmaf(hi_(xw[2 * wi]), wf[4 * wi + 1], a);
+      a = fmaf(lo_(xw[2 * wi + 1]), wf[4 * wi + 2], a);
+      a = fmaf(hi_(xw[2 * wi + 1]), wf[4 * wi + 3], a);
+    }
+    acc[t] = a;
+  }
 }
 // 8 k of BF16 weights against 8 smem bf16 (same order as dot_bf16_chunk)
 __device__ __forceinline__ float rdot_bf16(uint4 w, const bf16* xp, float acc) {
@@ -110,8 +123,8 @@ __global__ void __launch_bounds__(256, (KK > 4096 || T > 4) ? 1 : 2) rgemv_kerne
 #pragma unroll
   for (int s = 0; s < 4; ++s)
     if (s < p.nseg) (p.seg[s].aq ? need_q : need_raw) = true;
-  const bool gnorm = p.pro == PRO_GDNNORM;
-  if (gnorm) need_raw = false, need_q = true;
+  const bool gnorm = p.pro == PRO_GDNNORM && !p.xq;
+  if (gnorm || p.xq) need_raw = false, need_q = true;
   bf16* xr = reinterpret_cast<bf16*>(smem_raw);                       // [T][KPB]
   bf16* xq = xr + (need_raw ? (size_t)T * KPB : 0);                  // [T][KPB]
 
@@ -131,7 +144,12 @@ __global__ void __launch_bounds__(256, (KK > 4096 || T > 4) ? 1 : 2) rgemv_kerne
   }
 
   constexpr int NG = K / 32 / 8;  // 32-element groups per warp
-  if (gnorm) {
+  if (p.xq) {  // the activations are already the MXFP8 qdq values (rquant_rows / rgnorm_rows ran once per row): a copy into the padded layout
+    for (int idx = tid; idx < T * (K / 8); idx += 256) {
+      const int t = idx / (K / 8), q = idx % (K / 8);
+      *reinterpret_cast<uint4*>(xq + (size_t)t * KPB + pk(q * 8)) = *reinterpret_cast<const uint4*>(p.xq + (size_t)t * p.xstride + q * 8);
+    }
+  } else if (gnorm) {
     float nwv[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) nwv[q] = ldbf(p.gnorm_w + q * 32 + lane);
@@ -218,9 +236,7 @@ __global__ void __launch_bounds__(256, (KK > 4096 || T > 4) ? 1 : 2) rgemv_kerne
 #pragma unroll
       for (int i = 0; i < NC; ++i) {
         const int c = lane + 32 * i;
-        const float pw = ue8m0_pow2(R.s[i]);
-#pragma unroll
-        for (int t = 0; t < T; ++t) acc[t] = rdot_mxfp8(R.w[i], pw, (g.aq ? xq : xr) + (size_t)t * KPB + pk(c * 16), acc[t]);
+        rdot_mxfp8_rows<T>(R.w[i], ue8m0_pow2(R.s[i]), g.aq ? xq : xr, KPB, pk(c * 16), acc);
       }
     } else if constexpr (K == 2048 || KK > 4096) {
 #pragma unroll
@@ -282,6 +298,54 @@ __global__ void __launch_bounds__(256, (KK > 4096 || T > 4) ? 1 : 2) rgemv_kerne
   }
 }
 
+// ------------------------------------------------------------------------------------------------------------------------- activation quantisation
+// The MXFP8 qdq of the activations that the W8A8 GEMV prologue computed in every CTA (T x K values, the same ops), done once per row: one warp per
+// 32-element group (rquant_rows) or per GDN head of 128 (rgnorm_rows: gated RMSNorm + qdq). dst = bf16 qdq values [T][K], consumed through RGemvParams.xq.
+__global__ void __launch_bounds__(256) rquant_rows_kernel(const bf16* src, int xstride, bf16* dst, int K) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y;
+  const int gg = blockIdx.x * 8 + warp;
+  pdl_wait();
+  pdl_trigger();
+  if (gg * 32 >= K) return;
+  const float v = ldbf(src + (size_t)t * xstride + gg * 32 + lane);
+  uint8_t q, sb;
+  dst[(size_t)t * K + gg * 32 + lane] = __float2bfloat16_rn(mxfp8_quant_lane(v, q, sb));
+}
+
+__global__ void __launch_bounds__(256) rgnorm_rows_kernel(const bf16* x, const bf16* z, int xstride, const bf16* gnorm_w, float eps, bf16* dst) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y;
+  const int h = blockIdx.x * 8 + warp;
+  float nwv[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) nwv[q] = ldbf(gnorm_w + q * 32 + lane);
+  pdl_wait();
+  pdl_trigger();
+  float xv[4], zv[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    xv[q] = ldbf(x + (size_t)t * xstride + h * 128 + q * 32 + lane);
+    zv[q] = ldbf(z + (size_t)t * xstride + h * 128 + q * 32 + lane);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    float v = xv[q] * xv[q];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    ss += v;  // warp partials in order, as block_sum<128>
+  }
+  const float r = rsqrtf(__fadd_rn(__fdiv_rn(ss, 128.f), eps));
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    float v = __fmul_rn(__fmul_rn(xv[q], r), nwv[q]);
+    v = __fmul_rn(v, sigmoidf_(zv[q]));
+    const bf16 yb = __float2bfloat16_rn(v);
+    const float yf = __bfloat162float(yb);
+    uint8_t qq, sb;
+    dst[(size_t)t * 4096 + h * 128 + q * 32 + lane] = __float2bfloat16_rn(mxfp8_quant_lane(yf, qq, sb));
+  }
+}
+
 int num_sms() {
   static int n = 0;
   if (!n) {
@@ -303,8 +367,20 @@ int occupancy(bool nr, bool nq) {
   int& nb = cached[(nr ? 1 : 0) | (nq ? 2 : 0)];
   if (!nb) {
     const size_t smem = smem_bytes<KK, T>(nr, nq);
-    if (cudaFuncSetAttribute(rgemv_kernel<KK, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)std::max<size_t>(smem, 1)) != cudaSuccess) nb = 1;
-    else if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, rgemv_kernel<KK, T>, 256, smem) != cudaSuccess || nb < 1) nb = 1;
+    // review 3 (q10 M4): the attribute only ever grows (a later, smaller combination used to lower it below an earlier, larger one: that launch would fail),
+    // and a failed attempt (more than the device's opt-in limit) clears the error state instead of leaving it for the next unrelated CUDA call
+    static size_t set_max = 0;
+    cudaError_t e = cudaSuccess;
+    if (smem > set_max) {
+      e = cudaFuncSetAttribute(rgemv_kernel<KK, T>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)std::max<size_t>(smem, 1));
+      if (e == cudaSuccess) set_max = smem;
+      else cudaGetLastError();
+    }
+    if (e != cudaSuccess) nb = 1;
+    else if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, rgemv_kernel<KK, T>, 256, smem) != cudaSuccess || nb < 1) {
+      cudaGetLastError();
+      nb = 1;
+    }
   }
   return nb;
 }
@@ -313,7 +389,7 @@ template <int KK, int T>
 int launch(const RGemvParams& p, cudaStream_t s, int total) {
   bool nr = false, nq = false;
   for (int i = 0; i < p.nseg; ++i) (p.seg[i].aq ? nq : nr) = true;
-  if (p.pro == PRO_GDNNORM) nr = false, nq = true;
+  if (p.pro == PRO_GDNNORM || p.xq) nr = false, nq = true;
   const size_t smem = smem_bytes<KK, T>(nr, nq);
   const int nb = occupancy<KK, T>(nr, nq);
   const int warps = nb * num_sms() * 8;
@@ -360,7 +436,9 @@ void warm_k() {
 
 int rgemv(const RGemvParams& p, cudaStream_t s) {
   if (p.nseg < 1 || p.nseg > 4) throw std::runtime_error("rgemv: bad segment count");
+  if (p.xq && (p.K != 4096 && p.K != 2048)) throw std::runtime_error("rgemv: xq needs K = 2048 or 4096");
   for (int i = 0; i < p.nseg; ++i) {
+    if (p.xq && p.seg[i].fmt != GFMT_MXFP8) throw std::runtime_error("rgemv: pre-quantised activations feed MXFP8 segments only");
     if (p.seg[i].fmt == GFMT_BF16 && p.seg[i].aq) throw std::runtime_error("rgemv: BF16 segments take the raw activation (aq = 0)");
     if (p.seg[i].fmt == GFMT_MXFP8 && !p.seg[i].aq) throw std::runtime_error("rgemv: MXFP8 segments are W8A8 (aq = 1)");
   }
@@ -373,6 +451,13 @@ int rgemv(const RGemvParams& p, cudaStream_t s) {
     return bf ? launch_t<4097>(p, s, total) : launch_t<4096>(p, s, total);
   }
   throw std::runtime_error("rgemv: unsupported K");
+}
+
+void rquant_rows(const bf16* src, int xstride, bf16* dst, int T, int K, cudaStream_t s) {
+  launch_pdl(rquant_rows_kernel, dim3((K / 32 + 7) / 8, T), dim3(256), 0, s, src, xstride, dst, K);
+}
+void rgnorm_rows(const bf16* x, const bf16* z, int xstride, const bf16* gnorm_w, float eps, bf16* dst, int T, cudaStream_t s) {
+  launch_pdl(rgnorm_rows_kernel, dim3(4, T), dim3(256), 0, s, x, z, xstride, gnorm_w, eps, dst);
 }
 
 void rgemv_warm() {

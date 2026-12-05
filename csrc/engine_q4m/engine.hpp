@@ -16,6 +16,9 @@
 namespace q4m {
 
 struct FastCtl;  // fast.hpp (Q5 declarations below only name pointers to it)
+struct SpecDev;  // spec.hpp
+class PleStage;  // ple_q4m_stage.hpp (PLE n-gram offload)
+struct PleStats;
 
 struct HostTensor {
   std::string dtype;  // bf16 f32 i32 i64 u8
@@ -30,6 +33,13 @@ struct EngineConfig {
   bool kv_fp8 = false;
   int moe_mode = 0;      // 0 = NVFP4 experts through mma.sync block-scaled FP4 (A4 activations), 1 = exact fp32 emulation of the same operands
   size_t arena_mib = 6144;
+  // ---- PLE n-gram table placement (csrc/engine_q4m/ple_q4m_stage.{hpp,cpp}; docs/qwen4_results.md "PLE n-gram table offload"). 0 = resident (the
+  // default: unchanged speed and bits, none of the offload code runs), 1 = shadow (table resident, every reader also stages from the sidecar and
+  // compares), 2 = disk (the 19 GiB table is not loaded; every reader is fed from the sidecar).
+  int ngram_mode = 0;
+  std::string ngram_sidecar;
+  int ngram_threads = 128, ngram_lru_mib = 128, ngram_timeout_ms = 30000;
+  bool ngram_early = true, ngram_direct = true;
 };
 
 class Engine {
@@ -140,13 +150,29 @@ class Engine {
     // prefill chunk. on_boundary(c0): called at the top of every prefill chunk after `resume` (the state is that of a cold run's prefill at row c0).
     std::function<void(int, int)> pre_write;
     std::function<void(int)> on_boundary;
+    // Q9b: rows computed per prefill step (a multiple of `chunk`; 0 or <= chunk: one chunk, as before). The snapshot grid stays `chunk`: a step never crosses
+    // a row where on_boundary / snap_at wants to act. next_stop(c0): the first multiple of `chunk` above c0 at which on_boundary may act (INT_MAX: none).
+    // The prefill is bitwise chunk invariant (Q4), so the state at every grid row is that of a 1024-row run.
+    int compute_chunk = 0;
+    std::function<int(int)> next_stop;
   };
   struct SpecCancelled : std::runtime_error {
     SpecCancelled() : std::runtime_error("cancelled") {}
   };
+  // review 3 (M5): thrown by spec_cycle_batch BEFORE any device work when the plan cannot include one slot (not decoding, no room, another draft vocabulary):
+  // the Runner ends that request and runs the cycle again for the others (their state is untouched).
+  struct BatchSlotError : std::runtime_error {
+    int slot;
+    BatchSlotError(int s, const std::string& m) : std::runtime_error(m), slot(s) {}
+  };
+  void inject_batch_fail(int slot) { inj_batch_slot_.store(slot); }  // test seam: the next batched plan that contains `slot` throws BatchSlotError for it (one shot)
+  void set_sel_short(bool on) { sel_short_ = on; }  // Q9b test seam: false = every graph keeps the long-select kernels (the Q9 behaviour)
+  int pf_pos() const;  // Q9b: rows of the resumable prefill done so far (bound slot)
   bool spec_snap_taken() const { return snap_taken_; }  // snapshot() taken by the latest spec_begin (at its snap_at)
   struct MemInfo {
     size_t free_b = 0, total_b = 0, mem_available = 0;
+    size_t ple_resident_bytes = 0, ple_host_bytes = 0, ple_pinned_bytes = 0, ple_device_bytes = 0;  // the PLE table's placement
+    int ple_mode = 0;
   };
   MemInfo mem_info();
   void mem_guard(size_t extra_bytes);  // throws unless MemAvailable >= 4 GiB + extra_bytes
@@ -201,6 +227,20 @@ class Engine {
   // sample hidden [H] of the drafter's last prompt row (the one the first draft is taken from) of the latest spec_begin.
   std::vector<uint16_t> mtp_state_rows(int which, int n);
   std::vector<uint16_t> mtp_last_sample();
+
+  // ================================================================================================================
+  // PLE n-gram table offload (csrc/engine_q4m/ple_q4m_stage.cpp, ple_q4m_kernels.cu). Self-contained section: new members only.
+  // ngram_mode 0 (EngineConfig): resident, nothing below runs. 1 shadow / 2 disk: every reader of the table (T = 1 step, speculative verify rows,
+  // prefill chunks with read-ahead, reference path) stages its rows from the sidecar first; the kernels check the staged row ids.
+  // ================================================================================================================
+  bool ple_staged() const { return ple_ != nullptr; }  // rows are staged from the sidecar (and compared with the table in shadow mode)
+  bool ple_disk() const { return w_.ple.staged; }      // the table is not in memory
+  PleStats ple_stats();                                // safe from any thread
+  void ple_check_now();                                // reads the staged-row check flag (synchronises); throws std::runtime_error if a check failed
+  void ple_clear_err();                                // clears the device check flag (a failed request's flag must not fail the next)
+  void ple_inject(int kind, int skip = 0);             // gates: flip one staged tag once (1 T=1, 2 verify, 3 prefill chunk, 4 reference path)
+  void ple_reset_stats();                              // gates: zero the offload counters and histograms (a measurement window)
+  void ple_clear_lru();                                // gates: cold sidecar reads (clears the host row cache)
 
  private:
   struct Arena {
@@ -263,6 +303,11 @@ class Engine {
   struct PfImpl;
   std::shared_ptr<PfImpl> pf_;
   PfImpl& pf_ctx(int rows);
+  // Q9b: prefill() split (one chunk of `n` rows of ids[c0..], starting at KV position pos0): begin = PLE read-ahead, tokens, embedding; layers = launches layers
+  // [L, L + k) and advances L (true when all are launched); tail = wait, final mixer of the last `tail` rows (hidden, X4) and the PLE check
+  void pf_chunk_begin(const std::vector<int64_t>& ids, size_t c0, int n, int CH);
+  bool pf_chunk_layers(const std::vector<int64_t>& sub, int pos0, int n, int& L, int k);
+  void pf_chunk_tail(int n, int tail, std::vector<uint16_t>& hidden, std::vector<uint16_t>& X4);
   void pf_hc(const HcW& hc, const bf16* X, int T, bool quant);
   void pf_gdn(int L, const LayerW& lw, int T, const bf16* X);
   void pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X);
@@ -296,6 +341,75 @@ class Engine {
   void mtp_pf_begin_stats();
   void mtp_pf_note(double ms_main, double ms_mtp_host, bool fast);
   void mtp_pf_set_sample(const std::vector<uint16_t>& smp);
+
+  // ---- Q9 concurrency private state (slots.cpp)
+  struct SlotX;  // the parts of a slot that live in FastCtx / PfImpl / SpecCtx (spec_ctx.hpp)
+  struct Slot {
+    int cap = 0;
+    int pos = 0;
+    int64_t ple_ctx[2] = {0, 0};
+    std::map<int, AttnCache> kv;
+    std::map<int, GdnState> gdn;
+    DeviceBuffer ple_hist;
+    std::shared_ptr<SlotX> x;
+  };
+  std::vector<Slot> slots_;
+  int n_slots_ = 1, cur_ = 0, live_cap_ = 0;
+  std::map<int, cudaGraphExec_t> bgraphs_;  // batched verify graphs by (slot mask, sampled mask)
+  bool bg_pdl_ = false, bg_fp8_ = false;
+  int bg_nd_ = 0;
+  struct BPlan {
+    int n = 0, rows = 0;
+    int slot[4] = {0, 0, 0, 0}, row0[4] = {0, 0, 0, 0}, T[4] = {2, 2, 2, 2};
+    bool samp[4] = {false, false, false, false};
+    int nd = 65536;
+    int row_group[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  } bplan_;
+  std::atomic<bool> sel_short_{true};  // review 2 (H6): written by the server thread, read by the worker
+  struct BatchStats {
+    long cycles = 0, rows = 0, captured = 0;
+    double ms = 0, warm_ms = 0;
+    // Q9b: prefill accounting (serving): steps (begin..end wall, includes decode rounds of an overlapped step), rows, the finish (first token + first draft)
+    long pf_steps = 0, pf_rows = 0, pf_finishes = 0;
+    double pf_step_ms = 0, pf_finish_ms = 0, pf_end_ms = 0;
+  } bstats_;
+  int live_cap() const { return live_cap_ ? live_cap_ : cfg_.max_seq; }  // rows of the bound slot's KV caches
+  void slot_swap(Slot& s);
+  void pf_slot_swap(SlotX& x);  // pf_q4m_driver.cpp: the prefill's compressed keys of the slot
+  Slot& slot_ref(int i);  // the parked state of slot i (i must not be bound)
+  std::map<int, AttnCache>& slot_kv(int i) { return i == cur_ ? kv_ : slots_.at(i).kv; }
+  void spec_launch_verify_b(int key);
+  void ple_stage_batch();  // PLE offload: the rows of the batch plan (spec_batch.cpp)
+  void pf_abort();         // drops the staged PLE chunks and the resumable prefill state of the bound slot (failed / cancelled prefill)
+  void spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const FastCtl* ctl, bool mtp);
+  void spec_launch_ple_rows_b(bf16* X);
+  void spec_launch_mtp_rows_b(const bf16* hid, bf16* Xout);
+  // ---- PLE offload private state / helpers (ple_q4m_stage.cpp)
+  std::shared_ptr<PleStage> ple_;
+  struct PleHost;
+  std::shared_ptr<PleHost> plh_;
+  void ple_validate_opts() const;
+  void ple_preflight(const std::string& model_dir);   // before any weight is loaded: sidecar opens, is verified, matches the checkpoint
+  void ple_open_store(const std::string& model_dir);  // after the weights: identity re-checked against the loaded parameters
+  void ple_close_store();
+  void ple_fill_mem_info(MemInfo& m);
+  void ple_check_pf();                                // review 2 (C4): prefill-word check
+  void ple_consume_check();                           // after a sync that followed ple_->enqueue_readback: throws like ple_check_now
+  void ple_stage_t1(int64_t tok, const int64_t ctx[2]);
+  void ple_t1_post_launch();
+  void ple_stage_verify(const int32_t* vtok, int T, const int64_t ctx[2]);
+  void ple_verify_post_launch(int T);
+  void ple_spec_stage(const SpecDev& last, int T);
+  void ple_vr_arm();  // disk mode: arms the late-staging flag of the verify rows before the graph is launched
+  void ple_early_issue(const SpecDev* dev, int slot, cudaStream_t s);
+  void ple_early_poll(int Kt);
+  void ple_pf_ensure(int rows);
+  void ple_pf_reset();
+  void ple_pf_prefetch(const std::vector<int64_t>& toks, size_t from, int n, const int64_t ctx[2]);
+  void ple_pf_ahead(const std::vector<int64_t>& toks, size_t from, int n, const int64_t ctx[2]);
+  void ple_pf_chunk_begin(const std::vector<int64_t>& ids, size_t c0, int n, int CH);  // prefill(): read ahead around the chunk about to run
+  void ple_pf_lookup(const std::vector<int64_t>& gid, const int64_t* gid_dev, int T, bf16* out);
+  void ple_ref_lookup(const std::vector<int64_t>& gid, const int64_t* gid_dev, int T, bf16* out);
  public:
   // ================================================================================================================
   // Q8 multi-entry prefix cache (csrc/engine_q4m/state_snap_q4m.cpp). Self-contained section: new members only.
@@ -320,6 +434,51 @@ class Engine {
   void state_digest(int rows, uint64_t d[4]);
   uint64_t rows_hash(int rows);  // d[0] + d[1] mixed: a debug check of restored pages
   void pf_ck_reset();            // the prefill's compressed-key cache is rebuilt from the raw keys at the next chunk (after a restore)
+
+  // ================================================================================================================
+  // Q9 concurrency (csrc/engine_q4m/slots.cpp, spec_batch.cpp). Self-contained section: new members only.
+  // Up to kMaxSlots resident sequences. The single-sequence code (prefill, spec_begin / spec_cycle, the cache, the snapshots) always works on the *bound* slot
+  // (slot_bind): its state lives in the ordinary members; the other slots are parked in slots_. A batched cycle (spec_cycle_batch) parks the bound slot and
+  // runs the verify of up to 8 rows (2 per sequence, K = 1) of several slots in one graph.
+  // ================================================================================================================
+  static constexpr int kMaxSlots = 4;
+  void slots_init(int n, int cap_other);  // n slots (1..4): slot 0 keeps the engine's max_seq rows, slots 1.. get cap_other rows (<= max_seq). Call once, before use
+  int n_slots() const { return n_slots_; }
+  int slot_cap(int i) const;
+  int cur_slot() const { return cur_; }
+  bool slot_done(int i) const;  // the bound or a parked slot's speculation is done (after a cycle)
+  void slot_bind(int i);  // makes slot i the bound one (parks the previous)
+  void slot_park();       // parks the bound slot (nothing bound until the next slot_bind)
+  // resumable spec_begin on the bound slot: pf_start = checks and the reset / resume; pf_step = one prefill chunk (true when the prompt is fully prefilled);
+  // pf_finish = first token, drafter state, compressed keys, device control block (returns the first token). spec_begin == these three in a row.
+  void pf_start(const std::vector<int64_t>& prompt, const SpecOpts& o);
+  bool pf_step();
+  // Q9b: pf_step in three parts, so that the Runner can run decode rounds between slices of the layer loop (the prefill kernels of the slices already launched
+  // keep running while the decode graph of another slot runs on its own stream). pf_step == begin; layers(any); end.
+  bool pf_step_begin();         // hooks, rows of the step, PLE read-ahead, embedding; true = the prompt was already complete (nothing to run)
+  bool pf_step_layers(int k);   // launches up to k more layers (asynchronous); true when every layer of the step is launched
+  bool pf_step_end();           // waits for the step, final state, drafter chunk; true when the prompt is fully prefilled
+  int32_t pf_finish();
+  void pf_abort_public() { pf_abort(); }
+  void pf_drop_staged() { if (ple_) ple_pf_reset(); }  // Q9b: another prefill takes over: the chunks staged ahead for this one are dropped
+  int pf_rows_left();  // prompt rows not yet prefilled (bound slot)
+  // One batched cycle (verify 2 rows per sequence + drafter catch-up + first drafts) over the decoding slots `slots` (2..4, all spec_begin'ed, K = 1).
+  // out[i] = the tokens emitted for slots[i] (empty if it was already done). Leaves no slot bound.
+  void spec_cycle_batch(const std::vector<int>& slots, std::vector<std::vector<int32_t>>& out);
+  std::atomic<int> inj_batch_slot_{-1};
+  int slot_nd(int sl) const;  // the draft vocabulary of the sequence in slot sl (review 3, q10 H10)
+  void ple_release_late();  // review 3 (q10 M2): releases a graph that waits for late-staged rows after a failed launch (no-op unless late staging)
+  // Captures (no kernel runs) the batched verify graphs of every slot mask with 2..n_slots slots, greedy and all-sampled, for draft vocabulary `nd`: the first batched
+  // cycle of a mask then does not pay the capture. Parks the bound slot.
+  void batch_warm(int nd);
+  std::map<std::string, double> batch_stats();  // cycles, rows, ms of the batched cycles (host wall), graphs captured
+  // D2D copy of n 64-row pages of the KV caches (main layers and drafter) from slot `src` to slot `dst` (either may be the bound one)
+  void pages_copy(int src, int dst, int p0, int n);
+  // review 2 (H2): the decoding sequence of slot src (speculation active, between cycles) continues in the free slot dst (larger capacity): KV rows, GDN state
+  // (both parity buffers), PLE history, compressed keys, the speculative state and the sampler state are copied; its generation limit becomes new_max_new.
+  // The engine is left with no slot bound (the caller binds one). The source slot is free afterwards.
+  void slot_move(int src, int dst, int new_max_new);
+  size_t slot_bytes(int cap) const;  // device bytes of one extra slot of `cap` rows
 };
 
 }  // namespace q4m

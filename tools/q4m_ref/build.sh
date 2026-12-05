@@ -17,6 +17,6 @@ python3 -c "import nanobind" 2>/dev/null || pip install -q --target "$TOOLS" nan
 cmake -S /src -B /src/$BUILD -G Ninja -DCMAKE_BUILD_TYPE=Release -DDGXI_Q4M=ON -DDGXI_PYTHON=ON \
   -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" -DPython_EXECUTABLE="$(command -v python3)" \
   -Dnanobind_DIR="$(python3 -m nanobind --cmake_dir)" >/dev/null
-cmake --build /src/$BUILD -j ${J:-8} --target q4m_load_check _dgxi_q4m
+cmake --build /src/$BUILD -j ${J:-8} --target q4m_load_check _dgxi_q4m ngram_sidecar_q4m ngram_tests_q4m
 if [ "$MODE" = test ]; then PYTHONPATH=/src/$BUILD python3 -c "import _dgxi_q4m; print(\"import ok\", _dgxi_q4m.__file__)"; fi
 '

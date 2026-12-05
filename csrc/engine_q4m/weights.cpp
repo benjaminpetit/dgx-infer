@@ -44,6 +44,7 @@ class Loader {
   }
 
   const std::set<std::string>& consumed() const { return consumed_; }
+  void set_ple_skip_table(bool v) { ple_skip_table_ = v; }  // PLE offload (disk mode): the table is not uploaded
 
   TensorView take(const std::string& name, DType dt, const std::vector<int64_t>& shape) {
     if (!m_.has(name)) {
@@ -273,12 +274,18 @@ class Loader {
     }
     o.R = (int64_t)c_.ple_shards * c_.ple_shard_rows;
     const size_t shard_bytes = (size_t)c_.ple_shard_rows * c_.ple_head_dim;
-    o.rows = DeviceBuffer::alloc((size_t)o.R * c_.ple_head_dim);
-    rep_.device_bytes += o.rows.bytes;
-    for (int s = 0; s < c_.ple_shards; ++s)
-      put(take(p + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight", DType::F8_E4M3,
-               {c_.ple_shard_rows, c_.ple_head_dim}),
-          o.rows.as<uint8_t>() + (size_t)s * shard_bytes);
+    if (ple_skip_table_) {  // PLE offload (disk mode): every shard is still found and shape-checked (and counted as consumed), nothing is read or uploaded
+      o.staged = true;
+      for (int s = 0; s < c_.ple_shards; ++s)
+        take(p + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight", DType::F8_E4M3, {c_.ple_shard_rows, c_.ple_head_dim});
+    } else {
+      o.rows = DeviceBuffer::alloc((size_t)o.R * c_.ple_head_dim);
+      rep_.device_bytes += o.rows.bytes;
+      for (int s = 0; s < c_.ple_shards; ++s)
+        put(take(p + "ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight", DType::F8_E4M3,
+                 {c_.ple_shard_rows, c_.ple_head_dim}),
+            o.rows.as<uint8_t>() + (size_t)s * shard_bytes);
+    }
     // hash buffers vs table size
     for (int h = 0; h < c_.ple_heads; ++h)
       if (o.offsets[h] < 0 || o.sizes[h] <= 0 || o.offsets[h] + o.sizes[h] > o.R)
@@ -328,6 +335,7 @@ class Loader {
   QuantConfig qc_;
   LoadReport& rep_;
   bool verify_;
+  bool ple_skip_table_ = false;
   size_t cap_;
   DeviceBuffer slots_;
   std::vector<uint64_t> host_sum_;
@@ -345,6 +353,7 @@ LoadReport load_engine_weights(const std::string& model_dir, const EngineOpts& o
   DeviceUploader up;
   const bool whole = opts.layers.empty() && opts.load_ple && opts.load_lm_head && opts.load_mtp && opts.load_experts;
   Loader ld(*m, up, s, c, rep, opts.verify, 200000);
+  ld.set_ple_skip_table(!opts.ple_table);
   try {
     {
       DevMemTag tag("q4m.embed");

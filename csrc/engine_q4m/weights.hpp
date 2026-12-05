@@ -91,11 +91,13 @@ struct PleW {
   DeviceBuffer norm_key, norm_query, norm_conv;  // f32[4H] (bf16-exact)
   DeviceBuffer conv_w;                           // bf16[4H][4]
   bool loaded = false;
+  bool staged = false;  // PLE offload (ngram_mode 2): `rows` is not allocated, the kernels read staged rows (ple_q4m_stage.hpp)
 };
 
 struct EngineOpts {
   std::vector<int> layers;  // empty = all
   bool load_ple = true, load_lm_head = true, load_mtp = true, load_experts = true;
+  bool ple_table = true;    // false (PLE offload, disk mode): the 128 table shards are validated (dtype / shape) but neither read nor uploaded
   bool verify = true;       // device checksum of every uploaded tensor against the host bytes
 };
 

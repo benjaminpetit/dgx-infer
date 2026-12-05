@@ -19,7 +19,11 @@ import urllib.parse
 STOP_NOTE = "token_ids of x-dgxi-debug include the stop token"
 
 
-def req(base, path, body=None, method="POST", headers=None, timeout=900, raw=False):
+TIMEOUT = 900  # review 2 (H3): default client timeout (s); the LX windows raise it (a cold 512K prompt takes about 3 minutes, a 1M one 10+)
+
+
+def req(base, path, body=None, method="POST", headers=None, timeout=None, raw=False):
+    timeout = TIMEOUT if timeout is None else timeout
     u = urllib.parse.urlparse(base)
     c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
     h = {"content-type": "application/json"}

@@ -1,5 +1,6 @@
 """Anthropic-compatible routes: /v1/messages, /v1/messages/count_tokens."""
 import asyncio
+import contextlib
 import json
 import logging
 import secrets
@@ -7,9 +8,9 @@ import time
 
 from starlette.responses import JSONResponse
 
-from server.convert import (BadRequest, anthropic_messages, anthropic_tool_spec, build_prompt, check_prompt, max_new_of,
-                            resolve_sampling, stop_ids_of, stop_strings_of, thinking_kwargs)
-from server.engine import NotReady, Overloaded
+from server.convert import (BadRequest, ServerBusy, anthropic_messages, anthropic_tool_spec, build_prompt, check_prompt, max_new_of,
+                            resolve_sampling, run_cpu, stop_ids_of, stop_strings_of, thinking_kwargs)
+from server.engine import SESS_DONE, NotReady, Overloaded
 from server.gen import Gen, GenStreamingResponse, coalesce
 
 log = logging.getLogger("dgxi")
@@ -32,10 +33,12 @@ async def _body(request):
 
 def _err(ex):
     """BadRequest -> Anthropic error response (413 is request_too_large)."""
+    if isinstance(ex, ServerBusy):  # admission refused (qwen4_moe)
+        return ant_error(529, str(ex), "overloaded_error")
     return ant_error(ex.status, str(ex), "request_too_large" if ex.status == 413 else "invalid_request_error")
 
 
-async def _prompt(cfg, tmpl, body, tspec=None):
+async def _prompt(cfg, tmpl, body, tspec=None, host=None):
     """-> (text, ids, start_reasoning). tspec: the ToolSpec (tools rendered, forced prefix); None renders no tools."""
     messages, prefill = anthropic_messages(body)
     th = body.get("thinking")
@@ -49,16 +52,22 @@ async def _prompt(cfg, tmpl, body, tspec=None):
     if suffix:
         kw["enable_thinking"] = False  # forced tool use turns thinking off (the Anthropic API rejects the combination)
     try:  # H1/C8: off the event loop (Jinja2 + tokenization of a long prompt)
-        return await asyncio.to_thread(build_prompt, tmpl, messages, prefill=prefill, tools=tools, suffix=suffix, **kw)
+        return await run_cpu(host, build_prompt, tmpl, messages, prefill=prefill, tools=tools, suffix=suffix, **kw)
+    except ServerBusy:  # admission refused (qwen4_moe): not a template error
+        raise
     except ValueError as ex:
         raise BadRequest(f"chat template: {ex}")
 
 
 async def count_tokens(request):
     app = request.app.state
+    # review 3 (review-2 L7), qwen4_moe: counting needs no engine; a full generation queue must not refuse it (Claude Code counts while its own requests are queued).
+    # Only the tokenisation semaphore still applies. Hosts without `admission` (the other model): nothing changes.
+    adm = getattr(app.host, "admission", None)
     try:
-        body = await _body(request)
-        _, ids, _ = await _prompt(app.cfg, app.template, body, anthropic_tool_spec(body))
+        with (adm.exempt() if adm is not None else contextlib.nullcontext()):
+            body = await _body(request)
+            _, ids, _ = await _prompt(app.cfg, app.template, body, anthropic_tool_spec(body), app.host)
     except BadRequest as ex:
         return _err(ex)
     return JSONResponse({"input_tokens": len(ids)})
@@ -70,7 +79,7 @@ async def messages(request):
     try:
         body = await _body(request)
         tspec = anthropic_tool_spec(body)
-        _, ids, start_reasoning = await _prompt(cfg, tmpl, body, tspec)
+        _, ids, start_reasoning = await _prompt(cfg, tmpl, body, tspec, app.host)
         P = len(ids)
         if P >= cfg.max_seq and body.get("tools"):
             log.info("messages with %d tools: prompt %d tokens >= max_seq %d (model %s)", len(body["tools"]), P,
@@ -125,12 +134,41 @@ async def messages(request):
             out["dgxi"] = g.debug_info()
         return JSONResponse(out)
 
+    # review fixes (M3), qwen4_moe (host.usage_at_start): the cache split of the prompt is known only once the prefill has run. message_start is held
+    # until the first engine event (SSE comment lines keep the connection alive meanwhile) and carries the final split, input_tokens +
+    # cache_read_input_tokens == prompt tokens, the same numbers as message_delta. Other models: message_start at once, as before.
+    hold = bool(getattr(app.host, "usage_at_start", False))
+
     async def stream():
+        src = g.events()
+        pending = []
+        cached0 = 0
+        if hold:
+            t_wait = time.monotonic()
+            async for ev0 in src:
+                if ev0:  # review 3 (q10 M8): empty poll ticks are not kept (one per 100 ms during a long prefill)
+                    pending.append(ev0)
+                if ev0 or g.state == SESS_DONE or g.pipe.token_ids:
+                    break
+                if time.monotonic() - t_wait > PING_S:
+                    yield ": ping\n\n"  # an SSE comment: ignored by every client, not an event
+                    t_wait = time.monotonic()
+            try:  # review 3 (q10 M8): a released / failed session must not turn into an exception before message_start
+                cached0 = int(g.sess.stats().get("cached_tokens", 0) or 0)
+            except Exception:  # noqa: BLE001
+                cached0 = 0
         yield _ev("message_start", {"type": "message_start", "message": {
             "id": mid, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None,
-            "stop_sequence": None, "usage": {"input_tokens": g.P, "output_tokens": 0, "cache_read_input_tokens": 0,
+            "stop_sequence": None, "usage": {"input_tokens": g.P - cached0, "output_tokens": 0, "cache_read_input_tokens": cached0,
                                              "cache_creation_input_tokens": 0}}})
         yield _ev("ping", {"type": "ping"})
+
+        async def evs():
+            for e0 in pending:
+                yield e0
+            async for e1 in src:
+                yield e1
+
         idx = -1
         cur = None  # "thinking" | "text"
         last = time.monotonic()
@@ -144,7 +182,7 @@ async def messages(request):
                 out.append(_ev("content_block_stop", {"type": "content_block_stop", "index": idx}))
             return out
 
-        async for ev in g.events():
+        async for ev in (evs() if hold else src):
             emitted = False
             for k, v in coalesce(ev):  # one delta per poll batch and block type
                 if k == "tool_call":
@@ -192,6 +230,8 @@ async def messages(request):
               "usage": {"input_tokens": g.P - g.usage()["cached_tokens"],  # the final counts override message_start's
                         "output_tokens": g.pipe.completion_tokens,
                         "cache_read_input_tokens": g.usage()["cached_tokens"]}}  # D8: known only at the end
+        if hold:
+            md["usage"]["cache_creation_input_tokens"] = 0
         if debug:
             md["dgxi"] = g.debug_info()
         yield _ev("message_delta", md)

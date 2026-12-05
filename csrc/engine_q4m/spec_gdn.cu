@@ -1,6 +1,8 @@
 // Multi-row Gated DeltaNet for the verify pass (copy of fast_gdn.cu): the same two-CTAs-per-head kernel, with the state kept in registers across
 // T sequential rows (one state read, one write) and a device parity that selects the input / output state buffer, so a partly accepted
 // cycle replays only the accepted rows from the untouched input state. Per row the arithmetic is gdn_step_kernel's.
+#include <algorithm>
+
 #include "engine_q4m/fast_common.cuh"
 #include "engine_q4m/spec.hpp"
 
@@ -8,7 +10,7 @@ namespace q4m {
 namespace {
 constexpr int DK = 128;
 
-__global__ void __launch_bounds__(256, 2) rgdn_rec_kernel(const RGdnArgs a) {
+__device__ __forceinline__ void rgdn_rec_body(const RGdnArgs& a) {
   __shared__ float qs[DK], ks[DK];
   __shared__ float pr[8];
   __shared__ float xch[2][4][64];
@@ -102,12 +104,15 @@ __global__ void __launch_bounds__(256, 2) rgdn_rec_kernel(const RGdnArgs a) {
   for (int i = 0; i < 32; ++i) Sout[so + (size_t)(kg * 32 + i) * 128] = st[i];
 }
 
+__global__ void __launch_bounds__(256, 2) rgdn_rec_kernel(const RGdnArgs a) { rgdn_rec_body(a); }
+__global__ void __launch_bounds__(256, 2) rgdn_rec_batch_kernel(const RGdnBatch b) { rgdn_rec_body(b.a[blockIdx.y]); }
+
 // conv rows: window x_{t-3..t} of the sequence [hist0, hist1, hist2, qkv_0 ..]; taps products rounded to bf16, summed in tap order, silu
-__global__ void rgdn_conv_kernel(const RConvArgs a) {
+__device__ __forceinline__ void rgdn_conv_body(const RConvArgs& a) {
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   const int t = blockIdx.y;
   pdl_wait();
-  if (n >= 8192) return;
+  if (n >= 8192 || t >= a.T) return;
   float cw[4];
 #pragma unroll
   for (int k = 0; k < 4; ++k) cw[k] = ldbf(a.conv_w + (size_t)n * 4 + k);
@@ -120,9 +125,17 @@ __global__ void rgdn_conv_kernel(const RConvArgs a) {
   }
   a.conv_out[(size_t)t * 8192 + n] = __float2bfloat16_rn(siluf_(s));
 }
+__global__ void rgdn_conv_kernel(const RConvArgs a) { rgdn_conv_body(a); }
+__global__ void rgdn_conv_batch_kernel(const RConvBatch b) { rgdn_conv_body(b.a[blockIdx.z]); }
 }  // namespace
 
 void rgdn_rec(const RGdnArgs& a, cudaStream_t s) { launch_pdl(rgdn_rec_kernel, dim3(2 * GDN_NV), dim3(256), 0, s, a); }
 void rgdn_conv(const RConvArgs& a, cudaStream_t s) { launch_pdl(rgdn_conv_kernel, dim3(8192 / 256, a.T), dim3(256), 0, s, a); }
+void rgdn_rec_b(const RGdnBatch& b, cudaStream_t s) { launch_pdl(rgdn_rec_batch_kernel, dim3(2 * GDN_NV, b.n), dim3(256), 0, s, b); }
+void rgdn_conv_b(const RConvBatch& b, cudaStream_t s) {
+  int tmax = 1;
+  for (int i = 0; i < b.n; ++i) tmax = std::max(tmax, b.a[i].T);
+  launch_pdl(rgdn_conv_batch_kernel, dim3(8192 / 256, tmax, b.n), dim3(256), 0, s, b);
+}
 
 }  // namespace q4m

@@ -29,11 +29,18 @@ __global__ void __launch_bounds__(256) rhc_down_kernel(const RHcArgs a) {
   for (int i = 0; i < 8; ++i) nwv[i] = a.norm_w[s * H + tid + 256 * i];
   pdl_wait();
   pdl_trigger();
+  float xn_[8];  // the next row's activations are requested while the current row is reduced
+#pragma unroll
+  for (int i = 0; i < 8; ++i) xn_[i] = ldbf(a.X + s * H + tid + 256 * i);
   for (int t = 0; t < a.T; ++t) {
     float xv[8];
-    const bf16* xs = a.X + (size_t)t * H4 + s * H;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) xv[i] = ldbf(xs + tid + 256 * i);
+    for (int i = 0; i < 8; ++i) xv[i] = xn_[i];
+    if (t + 1 < a.T) {
+      const bf16* xs = a.X + (size_t)(t + 1) * H4 + s * H;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) xn_[i] = ldbf(xs + tid + 256 * i);
+    }
     float ss = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) ss += xv[i] * xv[i];
