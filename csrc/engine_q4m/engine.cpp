@@ -1,6 +1,7 @@
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload (ple_q4m_stage.cpp)
+#include "engine_q4m/vis_q4m.hpp"  // phase V
 
 #include <algorithm>
 #include <cmath>
@@ -81,6 +82,7 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
     k.raw = DeviceBuffer::alloc((size_t)cfg.max_seq * IDX_D * 2);
   }
   ple_hist_ = DeviceBuffer::alloc((size_t)9 * H4 * 2);
+  if (cfg.load_vision) vis_ = std::make_unique<VisionTower>(model_dir);  // phase V
   reset();
 }
 
@@ -102,6 +104,7 @@ void Engine::reset() {
   ple_ctx_[0] = ple_ctx_[1] = c_.eos;
   pos_ = 0;
   taps_.clear();
+  vis_seq_clear();  // phase V: a new sequence is text-only until pf_start says otherwise
 }
 void Engine::mtp_reset() {
   auto it = kv_.find(c_.n_layers);
@@ -238,8 +241,8 @@ bf16* Engine::qsa(int L, const LayerW& lw, bool mtp, const bf16* x, int T, int p
   rms_gemma(qg, T, NQ, HD, (long)NQ * HD * 2, 2 * HD, qn, (long)NQ * HD, HD, q.q_norm.as<bf16>(), nullptr, false, c_.eps);
   bf16* kn = A<bf16>((size_t)T * NKV * HD);
   rms_gemma(k, T, NKV, HD, (long)NKV * HD, HD, kn, (long)NKV * HD, HD, q.k_norm.as<bf16>(), nullptr, false, c_.eps);
-  rope(qn, T, NQ, (long)NQ * HD, HD, pos0, 1);
-  rope(kn, T, NKV, (long)NKV * HD, HD, pos0, 1);
+  vis_rope(qn, T, NQ, (long)NQ * HD, HD, pos0, 1);  // phase V: rope() for a text-only sequence
+  vis_rope(kn, T, NKV, (long)NKV * HD, HD, pos0, 1);
   bf16* gate = A<bf16>((size_t)T * NQ * HD);
   split_gate(qg, T, gate);
   tap(pfx + ".attn.q", qn, "bf16", {T, NQ, HD});
@@ -248,7 +251,7 @@ bf16* Engine::qsa(int L, const LayerW& lw, bool mtp, const bf16* x, int T, int p
   tap(pfx + ".attn.v", v, "bf16", {T, NKV, HD});
   bf16* iqq = A<bf16>((size_t)T * IDX_H * IDX_D);
   rms_gemma(iq, T, IDX_H, IDX_D, (IDX_H + 1) * IDX_D, IDX_D, iqq, IDX_H * IDX_D, IDX_D, q.iq_norm.as<bf16>(), nullptr, false, c_.eps);
-  rope(iqq, T, IDX_H, IDX_H * IDX_D, IDX_D, pos0, 1);
+  vis_rope(iqq, T, IDX_H, IDX_H * IDX_D, IDX_D, pos0, 1);
   kv_store(kn, v, iq, T, pos0, fp8, q.k_scale, q.v_scale, c.kc.ptr, c.vc.ptr, c.raw.as<bf16>());
   c.len = pos0 + T;
   const int Tk = pos0 + T, nb = Tk / IDX_G;
@@ -258,7 +261,7 @@ bf16* Engine::qsa(int L, const LayerW& lw, bool mtp, const bf16* x, int T, int p
     idx_pool(c.raw.as<bf16>(), nb, pool);
     kb = A<bf16>((size_t)nb * IDX_D);
     rms_gemma(pool, nb, 1, IDX_D, IDX_D, 0, kb, IDX_D, 0, q.ik_norm.as<bf16>(), nullptr, false, c_.eps);
-    rope(kb, nb, 1, IDX_D, 0, 0, IDX_G);  // rope at the position of the first key of each group
+    vis_rope(kb, nb, 1, IDX_D, 0, 0, IDX_G);  // rope at the position of the first key of each group
   }
   const float scale = (float)(0.0625 * (fp8 ? (double)q.k_scale : 1.0));
   const float vs = fp8 ? q.v_scale : 1.0f;

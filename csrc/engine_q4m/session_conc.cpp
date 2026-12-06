@@ -18,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "engine_q4m/vis_q4m.hpp"  // phase V
 #include "engine_q4m/checksum.hpp"
 #include "engine_q4m/session.hpp"
 
@@ -397,8 +398,50 @@ void Runner::start_act(Act& a) {
         q.last_snap = c0;  // review 2 (L4): a failed checkpoint is retried one span later, not at every 1024-row step
       }
     };
-  std::vector<int64_t> prompt(r.prompt.begin(), r.prompt.end());
+  std::vector<int64_t> prompt(r.prompt.size());
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = vis_true_id(r.prompt[i]);  // phase V: the engine reads the token ids (identity for text)
+  if (!r.images.empty()) encode_images(a, resume, o);
   e_.pf_start(prompt, o);
+}
+
+// Phase V: runs the vision tower for the images that have a row at or after the restore point (the others only contribute their positions), in steps of
+// vis_budget_ms of GPU time with a decode round of the other slots in between. The slot of `a` is bound on entry and on return.
+void Runner::encode_images(Act& a, int resume, Engine::SpecOpts& o) {
+  Session& s = *a.s;
+  const GenRequest& r = s.req_;
+  VisionTower* vt = e_.vision();
+  if (!vt) throw std::runtime_error("images: the vision tower is not loaded");
+  auto imgs = std::make_shared<std::vector<SeqImage>>();
+  a.cs.images = (int)r.images.size();
+  for (const ImageIn& im : r.images) {
+    SeqImage si;
+    si.offset = im.offset;
+    si.gh = im.gh / 2;
+    si.gw = im.gw / 2;
+    a.cs.image_tokens += si.gh * si.gw;
+    if (im.offset + si.gh * si.gw > resume) {
+      auto job = vt->begin(im.pixels->data(), im.gh, im.gw);
+      for (;;) {
+        if (s.cancel_.load()) throw Engine::SpecCancelled();
+        const bool fin = vt->step(*job, vis_budget_ms_.load());
+        if (fin) break;
+        bool dec = false;
+        for (auto& x : acts_) dec = dec || x->ph == Act::DECODE;
+        if (dec) {  // the other users decode between two steps of the encode
+          leave(a);
+          decode_round();
+          if (fatal_.load()) throw std::runtime_error("the engine failed (" + fatal_message() + ")");
+          enter(a);
+        }
+      }
+      a.cs.vision_ms += job->gpu_ms;
+      a.cs.vision_steps += job->steps;
+      ++a.cs.images_encoded;
+      si.feat = std::make_shared<DeviceBuffer>(std::move(job->out));
+    }
+    imgs->push_back(std::move(si));
+  }
+  o.images = imgs;
 }
 
 void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
@@ -469,6 +512,11 @@ void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
     s.stats_.batch_cycles = a.cs.batch_cycles;
     s.stats_.prefill_chunks = a.cs.prefill_chunks;
     s.stats_.prefill_wait_ms = a.cs.prefill_wait_ms;
+    s.stats_.images = a.cs.images;  // phase V
+    s.stats_.images_encoded = a.cs.images_encoded;
+    s.stats_.vision_steps = a.cs.vision_steps;
+    s.stats_.image_tokens = a.cs.image_tokens;
+    s.stats_.vision_ms = a.cs.vision_ms;
   }
   gc_store();
   sweep_invalid();  // review 2 (H1): entries that lost their pages and were never dropped

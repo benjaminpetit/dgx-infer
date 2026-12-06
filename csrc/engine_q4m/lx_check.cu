@@ -44,7 +44,10 @@ void fill(bf16* p, size_t n, uint32_t seed, int mode, float sigma) {
   fill_bf16<<<(unsigned)((n + 255) / 256), 256>>>(p, n, seed, mode, sigma);
   CUDA_CHECK(cudaGetLastError());
 }
-__global__ void set_pos(FastCtl* c, int pos) { c->pos = pos; }
+__global__ void set_pos(FastCtl* c, int pos) {
+  c->pos = pos;
+  c->pad = 0;  // phase V: rope offset (text)
+}
 
 struct SelCtx {
   int N, T, pos0, nb;

@@ -160,6 +160,8 @@ def main():
     import _dgxi_q4m as q
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     eng = q.Engine(a.model, max_seq=a.max_seq, kv_fp8=a.kv_fp8, arena_mib=6144)
+    if os.environ.get("DGXI_DV_ORDER"):  # speed hunt: run the gate with the ordered draft vocabulary
+        print("draft order:", eng.set_draft_order(os.environ["DGXI_DV_ORDER"]), "ids", flush=True)
     golds = {p: json.load(open(os.path.join(a.golden, p, "tokens.json"))) for p in a.prompts.split(",")}
     res = []
     modes = a.mode.split(",")

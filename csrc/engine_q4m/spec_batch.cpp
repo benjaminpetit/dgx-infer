@@ -165,11 +165,12 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
     p.seg[3] = rseg(q.idx, EPI_STORE, B.iq, (IDX_H + 1) * IDX_D);
     rfinish(p);
     rgemv(p, s);
-    for (int t = 0; t < T; ++t) {  // the T = 1 attention kernels, row by row in stream order, on the state of the sequence the row belongs to
+    // per-row argument blocks (the T = 1 kernels' arguments, on the state of the sequence the row belongs to)
+    auto row_args = [&](int t, int32_t* sel, float* part, AttnPrepArgs& ap, SelArgs& sa, AttnArgs& aa) {
       Slot& sl = slots_[P.slot[P.row_group[t]]];
       AttnCache& c = sl.kv.at(mtp ? c_.n_layers : L);
       bf16* ck = mtp ? sl.x->mck.as<bf16>() : sl.x->ck.at(L).as<bf16>();
-      AttnPrepArgs ap{};
+      ap = AttnPrepArgs{};
       ap.ctl = ctl + t;
       ap.qg = B.qg + (size_t)t * NQ * HD * 2;
       ap.k = B.kk + (size_t)t * NKV * HD;
@@ -189,21 +190,54 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
       ap.fp8 = fp8;
       ap.ks = q.k_scale;
       ap.vs = q.v_scale;
-      attn_prep(ap, s);
-      SelArgs sa{ctl + t, ap.iqq, ck, B.sel, cfg_.max_seq, f.sel_ws.as<float>()};
-      qsa_select(sa, s);
-      AttnArgs aa{};
+      sa = SelArgs{ctl + t, ap.iqq, ck, sel, cfg_.max_seq, f.sel_ws.as<float>()};
+      aa = AttnArgs{};
       aa.q = ap.qn;
       aa.gate = ap.gate;
       aa.kc = c.kc.ptr;
       aa.vc = c.vc.ptr;
-      aa.sel = B.sel;
-      aa.part = B.attn_part;
+      aa.sel = sel;
+      aa.part = part;
       aa.fp8 = fp8;
       aa.scale = (float)(0.0625 * (fp8 ? (double)q.k_scale : 1.0));
       aa.vs = fp8 ? q.v_scale : 1.0f;
       aa.ao = B.ao + (size_t)t * NQ * HD;
-      attn_decode(aa, s);
+    };
+    if (attn_lanes_ && !sel_needs_long() && T <= ATTN_LANES) {
+      // Speed hunt (attention lanes): round r stores the keys of row r of every sequence in one prep launch (rows of different sequences are independent; a
+      // sequence's rows stay in stream order across the rounds). Select / split / combine of a row read only cache rows and compressed blocks at or below its own
+      // position, which the later rounds do not write, so they run once for all rows after the last prep round. Per row bitwise the per-row launches below.
+      // Only in the short-select variant (the lane select has no long-select kernels).
+      int maxT = 0;
+      for (int i = 0; i < P.n; ++i) maxT = std::max(maxT, P.T[i]);
+      SelLanes slv{};
+      AttnLanes al{};
+      int nr = 0;
+      for (int r = 0; r < maxT; ++r) {
+        AttnPrepLanes pl{};
+        int n = 0;
+        for (int i = 0; i < P.n; ++i) {
+          if (P.T[i] <= r) continue;
+          row_args(P.row0[i] + r, B.selL + (size_t)nr * 2052, B.partL + (size_t)nr * ATTN_PART_ROW, pl.a[n], slv.a[nr], al.a[nr]);
+          ++n;
+          ++nr;
+        }
+        pl.n = n;
+        attn_prep_lanes(pl, s);
+      }
+      slv.n = al.n = nr;
+      qsa_select_lanes(slv, s);
+      attn_decode_lanes(al, s);
+    } else {
+      for (int t = 0; t < T; ++t) {  // the T = 1 attention kernels, row by row in stream order
+        AttnPrepArgs ap;
+        SelArgs sa;
+        AttnArgs aa;
+        row_args(t, B.sel, B.attn_part, ap, sa, aa);
+        attn_prep(ap, s);
+        qsa_select(sa, s);
+        attn_decode(aa, s);
+      }
     }
     RGemvParams o = base();
     o.K = 4096;
@@ -451,11 +485,12 @@ void Engine::spec_launch_verify_b(int) {
   lh.xstride = H;
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogitsB, VOCAB);
-  lh.seg[0].rows = P.nd;  // draft vocabulary: the first rows of the lm_head
+  lh.seg[0].rows = P.nd;  // draft vocabulary: the first rows of the lm_head, or of its ordered copy
+  if (dv_on(P.nd)) lh.seg[0].w = dv_rows(P.nd);
   rfinish(lh);
   rgemv(lh, s);
   for (int i = 0; i < P.n; ++i) {
-    draft_pick(S.devB + P.slot[i], S.mlogitsB + (size_t)i * VOCAB, 0, P.nd, s);
+    draft_pick(S.devB + P.slot[i], S.mlogitsB + (size_t)i * VOCAB, 0, P.nd, dv_map(P.nd), s);
     mtp_chain_arm(S.devB + P.slot[i], s);
   }
 }
@@ -618,6 +653,22 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   bstats_.cycles += 1;
   bstats_.rows += 2 * n;
   bstats_.ms += ms;
+}
+
+bool Engine::sel_needs_long() const { return qsa_select_long_on() && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB; }
+
+void Engine::set_attn_lanes(bool on) {
+  if (on == attn_lanes_) return;
+  if (!slots_.empty()) throw std::runtime_error("set_attn_lanes: call it before slots_init (the slots keep captured graphs)");
+  if (spec_ && spec_->active) throw std::runtime_error("set_attn_lanes: a speculation is active");
+  CUDA_CHECK(cudaDeviceSynchronize());
+  if (spec_) {
+    for (auto& kv : spec_->graphs) cudaGraphExecDestroy(kv.second);
+    spec_->graphs.clear();
+  }
+  for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);
+  bgraphs_.clear();
+  attn_lanes_ = on;
 }
 
 void Engine::batch_warm(int nd) {

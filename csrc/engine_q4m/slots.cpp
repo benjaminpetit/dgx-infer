@@ -242,6 +242,7 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   B.pos = A.pos;
   B.ple_ctx[0] = A.ple_ctx[0];
   B.ple_ctx[1] = A.ple_ctx[1];
+  vis_slot_move(src, dst);  // phase V: the sequence's mRoPE positions and rope offset
   xb.ck_pos = xa.ck_pos;
   xb.o = xa.o;
   xb.o.max_new = new_max_new;

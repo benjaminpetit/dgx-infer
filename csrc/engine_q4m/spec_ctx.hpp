@@ -28,6 +28,8 @@ struct RowBufs {
   bf16* oq;  // MXFP8 qdq of the o_proj / out_proj input rows [T][4096]
   int32_t* sel;
   float* attn_part;
+  int32_t* selL = nullptr;   // speed hunt (attention lanes): [ATTN_LANES][2052], one selection per lane
+  float* partL = nullptr;    // [ATTN_LANES][ATTN_PART_ROW]
   bf16* rlog;
   int32_t* ids;
   float* wts;

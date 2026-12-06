@@ -147,11 +147,12 @@ void Engine::fast_begin(bool pdl) {
   const int nb = pos_ / IDX_G;
   for (auto& [L, buf] : f.ck) {
     const LayerW& lw = w_.layers[L];
-    ck_build(kv_.at(L).raw.as<bf16>(), nb, lw.qsa.ik_norm.as<bf16>(), buf.as<bf16>(), f.s);
+    vis_ck_build(kv_.at(L).raw.as<bf16>(), nb, lw.qsa.ik_norm.as<bf16>(), buf.as<bf16>(), f.s);
   }
   FastCtl h{};
   h.tok = 0;
   h.pos = pos_;
+  h.pad = vis_rope_off();  // phase V: rope position = row + offset (0 for text)
   h.step = 0;
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
@@ -447,6 +448,7 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
   FastCtl h{};
   h.tok = (int32_t)tok;
   h.pos = pos_;
+  h.pad = vis_rope_off();  // phase V: rope position = row + offset (0 for text)
   h.step = 0;
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
@@ -509,6 +511,7 @@ std::vector<int64_t> Engine::fast_generate(int64_t tok, int n, bool graph) {
   FastCtl h{};
   h.tok = (int32_t)tok;
   h.pos = pos_;
+  h.pad = vis_rope_off();  // phase V: rope position = row + offset (0 for text)
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
@@ -559,6 +562,7 @@ std::vector<double> Engine::fast_time(int steps, bool graph) {
   FastCtl h{};
   h.tok = 1000;
   h.pos = pos_;
+  h.pad = vis_rope_off();  // phase V: rope position = row + offset (0 for text)
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
@@ -640,11 +644,12 @@ std::vector<uint16_t> Engine::fast_layer(int L, const std::vector<uint16_t>& Xh,
   // the compressed keys of this layer must cover [0, pos): rebuild them (cheap) so that the test seam works from any state
   if (lw.is_attn) {
     CUDA_CHECK(cudaDeviceSynchronize());
-    ck_build(kv_.at(L).raw.as<bf16>(), pos_ / IDX_G, lw.qsa.ik_norm.as<bf16>(), f.ck.at(L).as<bf16>(), f.s);
+    vis_ck_build(kv_.at(L).raw.as<bf16>(), pos_ / IDX_G, lw.qsa.ik_norm.as<bf16>(), f.ck.at(L).as<bf16>(), f.s);
   }
   FastCtl h{};
   h.tok = (int32_t)tok;
   h.pos = pos_;
+  h.pad = vis_rope_off();  // phase V: rope position = row + offset (0 for text)
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));

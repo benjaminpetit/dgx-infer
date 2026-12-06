@@ -154,7 +154,12 @@ async def chat_completions(request):
         body = await _json_body(request)
         _common_checks(body)
         tspec = openai_tool_spec(body)
-        messages = openai_messages(body.get("messages"))
+        vis = getattr(app.host, "vision", None)  # qwen4_moe image input (server/vision_api_q4m.py); the other model's host has none
+        job = None
+        if vis is None:
+            messages = openai_messages(body.get("messages"))
+        else:
+            messages, job = vis.openai_messages(body)
         kw = thinking_kwargs(cfg.default_thinking)
         kw.update(template_kwargs(body.get("chat_template_kwargs")))
         effort = body.get("reasoning_effort")
@@ -165,9 +170,9 @@ async def chat_completions(request):
         if tspec.forced_prefix:
             kw["enable_thinking"] = False
         try:  # H1/C8: Jinja2 + tokenization of a 100K+ token prompt must not stall the event loop (SSE, pings, /health)
-            _, ids, start_reasoning = await run_cpu(app.host, build_prompt, tmpl, messages, tools=tspec.tools,
-                                                    suffix=tspec.forced_prefix, **kw)
-        except ServerBusy:  # admission refused (qwen4_moe): not a template error
+            _, ids, start_reasoning = await run_cpu(app.host, build_prompt if job is None else job.build_prompt, tmpl, messages,
+                                                    tools=tspec.tools, suffix=tspec.forced_prefix, **kw)
+        except BadRequest:  # admission refused (qwen4_moe ServerBusy) or a q4m image error (its own 400): not a template error
             raise
         except ValueError as ex:
             raise BadRequest(f"chat template: {ex}")

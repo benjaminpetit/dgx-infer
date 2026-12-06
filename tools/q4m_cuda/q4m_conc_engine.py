@@ -28,6 +28,10 @@ from q4m_spec_bench import STOP, build_prompts  # noqa: E402
 def mk_engine(a):
     import _dgxi_q4m as q
     eng = q.Engine(a.model, max_seq=a.max_seq, arena_mib=a.arena_mib)
+    if os.environ.get("DGXI_DV_ORDER"):  # speed hunt: run the gate with the ordered draft vocabulary
+        print("draft order:", eng.set_draft_order(os.environ["DGXI_DV_ORDER"]), "ids", flush=True)
+    if os.environ.get("DGXI_LANES", "") == "0":  # speed hunt: per-row attention launches in the batched cycle (A/B of the attention lanes)
+        eng.set_attn_lanes(False)
     eng.slots_init(a.slots, a.slot_cap)
     return eng
 

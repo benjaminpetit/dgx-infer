@@ -18,6 +18,7 @@ namespace q4m {
 struct FastCtl;  // fast.hpp (Q5 declarations below only name pointers to it)
 struct SpecDev;  // spec.hpp
 class PleStage;  // ple_q4m_stage.hpp (PLE n-gram offload)
+class VisionTower;  // vis_q4m.hpp (phase V: image input)
 struct PleStats;
 
 struct HostTensor {
@@ -40,6 +41,14 @@ struct EngineConfig {
   std::string ngram_sidecar;
   int ngram_threads = 128, ngram_lru_mib = 128, ngram_timeout_ms = 30000;
   bool ngram_early = true, ngram_direct = true;
+  bool load_vision = false;  // phase V: load the vision tower (model.visual.*, 0.83 GiB) so that prompts may carry images
+};
+
+// Phase V: one image of a prompt as the text model sees it. `offset` = prompt row of its first <|image_pad|>; gh x gw = its token grid (after the 2x2
+// merge), row-major; feat = bf16 [gh * gw][2048] vision features on the device, or null when none of its rows is prefilled (rows restored from the cache).
+struct SeqImage {
+  int offset = 0, gh = 0, gw = 0;
+  std::shared_ptr<DeviceBuffer> feat;
 };
 
 class Engine {
@@ -130,6 +139,7 @@ class Engine {
     uint64_t seed = 0;
   };
   struct SpecOpts {
+    std::shared_ptr<const std::vector<SeqImage>> images;  // phase V: the images of the prompt (null = text only)
     SamplingParams sp;       // used when `sample` is set (temperature > 0, or temperature 0 with penalties)
     int k = 3;               // drafts per cycle (1..7); <= 0: adaptive (auto-K from the cost table and the measured acceptance)
     float tau = 0.f;         // gating threshold on the prefix confidence of the drafts: > 0 fixed, 0 off, < 0 auto (cost model)
@@ -207,6 +217,12 @@ class Engine {
   std::vector<int32_t> samp_counts();
   void set_vocab_valid(int v);
   int vocab_valid() const { return vocab_valid_; }
+  // Speed hunt: draft-vocabulary order. `ids` = distinct token ids, most likely first. A request with draft_vocab = N <= ids.size() then scores the lm_head rows of
+  // ids[0..N) (a contiguous gathered copy of those rows, the same bf16 values) instead of rows [0, N); a larger N (or no order) keeps the id order. Only the
+  // proposals change; the verify (and so the output) is exact either way. Call before the first speculative cycle (it drops the captured graphs). Empty = off.
+  void set_draft_order(const std::vector<int32_t>& ids);
+  int draft_order_size() const { return (int)dv_ids_.size(); }
+  void set_attn_lanes(bool on);  // speed hunt: attention lanes in the batched cycle (default on); per row bitwise either way; drops the batched graphs
   void spec_sampler_test(const SamplingParams& sp, const uint16_t* logits, int R, const int32_t* counts, const uint32_t* pbits, const int32_t* vtok, int pos,
                          std::vector<float>& p, std::vector<float>& pacc, std::vector<int32_t>& res, std::vector<int32_t>& full, int flags);
   void spec_sampler_draws(const SamplingParams& sp, const uint16_t* row, int x, int n, std::vector<float>& pa, std::vector<int32_t>& rr,
@@ -320,6 +336,11 @@ class Engine {
   std::shared_ptr<SpecCtx> spec_;
   bool snap_taken_ = false;
   int vocab_valid_ = 248320;  // ids >= vocab_valid_ are never sampled
+  DeviceBuffer dv_w_, dv_map_;    // speed hunt: bf16 [M][H] gathered lm_head rows, i32 [M] position -> token id
+  std::vector<int32_t> dv_ids_;
+  bool dv_on(int nd) const { return !dv_ids_.empty() && nd <= (int)dv_ids_.size(); }
+  const int32_t* dv_map(int nd) const { return dv_on(nd) ? static_cast<const int32_t*>(dv_map_.ptr) : nullptr; }
+  const uint8_t* dv_rows(int nd) const { return dv_on(nd) ? static_cast<const uint8_t*>(dv_w_.ptr) : nullptr; }
   void spec_alloc();
   void spec_launch_verify(int T);
   void spec_launch_chain(int = 0);
@@ -365,6 +386,8 @@ class Engine {
     int nd = 65536;
     int row_group[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   } bplan_;
+  bool sel_needs_long() const;  // the launches being made now include the long-select kernels (engine max_seq beyond 65,536 rows and not the short-select variant)
+  bool attn_lanes_ = true;  // speed hunt: batched cycles run the attention rows of different sequences in one launch per phase (set_attn_lanes)
   std::atomic<bool> sel_short_{true};  // review 2 (H6): written by the server thread, read by the worker
   struct BatchStats {
     long cycles = 0, rows = 0, captured = 0;
@@ -479,6 +502,39 @@ class Engine {
   // The engine is left with no slot bound (the caller binds one). The source slot is free afterwards.
   void slot_move(int src, int dst, int new_max_new);
   size_t slot_bytes(int cap) const;  // device bytes of one extra slot of `cap` rows
+  // ================================================================================================================
+  // Phase V: image input (csrc/engine_q4m/vis_q4m.{hpp,cu,cpp}, docs/qwen4_vision_plan.md). Self-contained section: new members only.
+  // A prompt with images: the image rows take the vision features instead of embed_tokens (pf_start's SpecOpts.images), every rope uses the row's
+  // mRoPE position (text (p, p, p); image row (st, st + r, st + c); the text after an image continues at st + max(gh, gw)), the PLE hash and the drafter
+  // read the token ids (<|image_pad|>). Per slot: the 3D positions and the rope table of the prompt rows, and the decode offset (rope position = row + off).
+  // Text-only sequences have off = 0 and no table: every kernel computes what it computed before.
+  // ================================================================================================================
+ public:
+  VisionTower* vision() { return vis_.get(); }
+  // Positions for a prompt of T rows on the bound slot (validates the image list; empty list = text only). Called by pf_start; public for the gates.
+  void vis_seq_set(const std::vector<SeqImage>& imgs, int T);
+  void vis_seq_clear();
+  int vis_rope_off() const { return vseq_[vslot()].off; }
+  // the per-row positions the bound slot uses, [rows][3] (rows = T of vis_seq_set; empty for a text-only sequence)
+  std::vector<int32_t> vis_positions() const { return vseq_[vslot()].host_p3; }
+
+ private:
+  struct VisSeq {
+    int T = 0, off = 0;
+    std::vector<SeqImage> imgs;
+    std::vector<int32_t> host_p3;
+    DeviceBuffer p3;  // i32 [T][3]
+    DeviceBuffer cs;  // f32 [T][64]
+    bool on() const { return T > 0; }
+  };
+  int vslot() const { return cur_ >= 0 && cur_ < kMaxSlots ? cur_ : 0; }
+  const float* vis_rope_cs(const float* global) const { return vseq_[vslot()].on() ? vseq_[vslot()].cs.as<float>() : global; }
+  void vis_inject(bf16* X, int row0, int n, cudaStream_t s);  // rows [row0, row0 + n) of the chunk X: image rows <- features
+  void vis_ck_build(const bf16* raw, int nb, const bf16* ik_norm, bf16* ck, cudaStream_t s);  // ck_build with the bound slot's positions
+  void vis_rope(bf16* x, int T, int heads, long tstride, long hstride, int pos0, int pos_stride);  // Q2 reference rope with the bound slot's positions
+  void vis_slot_move(int src, int dst);
+  std::unique_ptr<VisionTower> vis_;
+  VisSeq vseq_[kMaxSlots];
 };
 
 }  // namespace q4m

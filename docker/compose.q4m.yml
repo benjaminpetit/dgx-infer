@@ -45,7 +45,8 @@ services:
     entrypoint: ["python3", "-m", "server.launch_q4m"]
     command: ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests",
               "--max-seq", "524288", "--kv-fmt", "bf16", "--max-body-mib", "64", "--opts", "{\"arena_mib\":1024}",
-              "--ngram-table", "disk", "--ngram-sidecar", "/ngram/ple_q4m.sidecar"]
+              "--ngram-table", "disk", "--ngram-sidecar", "/ngram/ple_q4m.sidecar",
+              "--image-max-pixels", "2457600"]
     deploy: {resources: {reservations: {devices: [{driver: nvidia, count: all, capabilities: [gpu]}]}}}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]

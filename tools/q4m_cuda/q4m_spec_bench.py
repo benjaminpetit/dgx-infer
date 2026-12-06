@@ -93,6 +93,8 @@ def main():
     ap.add_argument("--no-graph", action="store_true")
     ap.add_argument("--mtp-pf", default="fast", choices=["fast", "ref"], help="Q8: the drafter prefill (fast kernels, or the Q5 reference mtp_forward)")
     ap.add_argument("--out", default="")
+    ap.add_argument("--dv-order", default="", help="speed hunt: draft-order file (Engine.set_draft_order)")
+    ap.add_argument("--save-ids", action="store_true", help="store the generated ids of every row (corpus for q4m_draft_order.py)")
     a = ap.parse_args()
     import _dgxi_q4m as q
     if a.out:
@@ -100,6 +102,8 @@ def main():
     prompts = build_prompts(a.model, a.prompts.split(","))
     eng = q.Engine(a.model, max_seq=a.max_seq, kv_fp8=a.kv_fp8, arena_mib=6144)
     eng.set_mtp_prefill_fast(a.mtp_pf == "fast")
+    if a.dv_order:
+        print("draft order:", eng.set_draft_order(a.dv_order), "ids", flush=True)
     graph = not a.no_graph
     ks = [int(x) for x in a.k.split(",")]
     taus = [float(x) for x in a.tau.split(",")]
@@ -145,6 +149,8 @@ def main():
                                      begin_ms=st["ms_begin"]))
                 med = sorted(rows, key=lambda x: x["tok_s"])[len(rows) // 2]
                 res["rows"].append(dict(prompt=nm, kind=kind, k=k, tau=tau, dv=dv, P=len(ids), **med, runs=[x["tok_s"] for x in rows]))
+                if a.save_ids:
+                    res["rows"][-1]["gen_ids"] = out
                 print(f"[{nm}] K={'auto' if k <= 0 else k} tau={tau} dv={dv}: {med['tok_s']:.1f} tok/s  (x{med['tok_s'] / base:.2f} vs T=1)  tok/cycle {med['tok_per_cycle']:.2f}  "
                       f"alpha1 {med['alpha1']:.3f}  ms/cycle {med['ms_per_cycle']:.1f}  rows/cycle {med['rows_per_cycle']:.2f}  completion {med['completion']}", flush=True)
                 if a.out:

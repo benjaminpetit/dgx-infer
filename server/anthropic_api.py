@@ -38,9 +38,15 @@ def _err(ex):
     return ant_error(ex.status, str(ex), "request_too_large" if ex.status == 413 else "invalid_request_error")
 
 
-async def _prompt(cfg, tmpl, body, tspec=None, host=None):
-    """-> (text, ids, start_reasoning). tspec: the ToolSpec (tools rendered, forced prefix); None renders no tools."""
-    messages, prefill = anthropic_messages(body)
+async def _prompt(cfg, tmpl, body, tspec=None, host=None, count=False):
+    """-> (text, ids, start_reasoning). tspec: the ToolSpec (tools rendered, forced prefix); None renders no tools.
+    count: token counting only (qwen4_moe: images are decoded and sized, but their pixels are not computed)."""
+    vis = getattr(host, "vision", None)  # qwen4_moe image input (server/vision_api_q4m.py); the other model's host has none
+    job = None
+    if vis is None:
+        messages, prefill = anthropic_messages(body)
+    else:
+        messages, prefill, job = vis.anthropic_messages(body, count_only=count)
     th = body.get("thinking")
     if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive"):
         kw = {"enable_thinking": True}
@@ -52,8 +58,8 @@ async def _prompt(cfg, tmpl, body, tspec=None, host=None):
     if suffix:
         kw["enable_thinking"] = False  # forced tool use turns thinking off (the Anthropic API rejects the combination)
     try:  # H1/C8: off the event loop (Jinja2 + tokenization of a long prompt)
-        return await run_cpu(host, build_prompt, tmpl, messages, prefill=prefill, tools=tools, suffix=suffix, **kw)
-    except ServerBusy:  # admission refused (qwen4_moe): not a template error
+        return await run_cpu(host, build_prompt if job is None else job.build_prompt, tmpl, messages, prefill=prefill, tools=tools, suffix=suffix, **kw)
+    except BadRequest:  # admission refused (qwen4_moe ServerBusy) or a q4m image error (its own 400): not a template error
         raise
     except ValueError as ex:
         raise BadRequest(f"chat template: {ex}")
@@ -67,7 +73,7 @@ async def count_tokens(request):
     try:
         with (adm.exempt() if adm is not None else contextlib.nullcontext()):
             body = await _body(request)
-            _, ids, _ = await _prompt(app.cfg, app.template, body, anthropic_tool_spec(body), app.host)
+            _, ids, _ = await _prompt(app.cfg, app.template, body, anthropic_tool_spec(body), app.host, count=True)
     except BadRequest as ex:
         return _err(ex)
     return JSONResponse({"input_tokens": len(ids)})

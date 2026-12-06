@@ -18,7 +18,7 @@ __global__ void spec_prep_kernel(SpecDev* s, FastCtl* ctl, int32_t* vtok, int T)
     ctl[t].tok = tk[t];
     ctl[t].pos = s->pos + t;
     ctl[t].step = 0;
-    ctl[t].pad = 0;
+    ctl[t].pad = s->pad;  // phase V: the sequence's rope offset (0 for text)
     if (t == 0) {
       ctl[t].ple_ctx[0] = s->ple_ctx[0];
       ctl[t].ple_ctx[1] = s->ple_ctx[1];
@@ -221,7 +221,13 @@ __global__ void select_row_kernel(const SpecDev* s, const bf16* rows, int stride
   for (int i = threadIdx.x; i < stride; i += blockDim.x) out[i] = rows[(size_t)row * stride + i];
 }
 
-__global__ void __launch_bounds__(1024) draft_pick_kernel(SpecDev* s, const bf16* logits, int mode, int nv) {
+__global__ void gather_rows_kernel(const bf16* W, const int32_t* ids, bf16* out) {
+  const bf16* src = W + (size_t)ids[blockIdx.x] * H;
+  bf16* dst = out + (size_t)blockIdx.x * H;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void __launch_bounds__(1024) draft_pick_kernel(SpecDev* s, const bf16* logits, int mode, int nv, const int32_t* map) {
   __shared__ float sv[1024];
   __shared__ int si[1024];
   __shared__ float sred[32];
@@ -251,7 +257,8 @@ __global__ void __launch_bounds__(1024) draft_pick_kernel(SpecDev* s, const bf16
     __syncthreads();
   }
   const float mx = sv[0];
-  const int tok = si[0] >= nv ? 0 : si[0];
+  const int pos_ = si[0] >= nv ? 0 : si[0];
+  const int tok = map ? map[pos_] : pos_;
   float sum = 0.f;
   for (int i = threadIdx.x; i < nv; i += 1024) sum += expf(ldbf(logits + i) - mx);
   sum = block_sum<1024>(sum, sred);
@@ -271,7 +278,7 @@ __global__ void mtp_catch_ctl_kernel(SpecDev* s, FastCtl* mctl, const int32_t* a
     mctl[t].tok = a[t];
     mctl[t].pos = P + t;
     mctl[t].step = 0;
-    mctl[t].pad = 0;
+    mctl[t].pad = s->pad;
   }
   s->mpos = s->pos;  // the first chain step sits after the last committed row
 }
@@ -288,7 +295,7 @@ __global__ void mtp_chain_ctl_kernel(SpecDev* s, FastCtl* m1) {
     m1->tok = s->draft[k - 1];
     m1->pos = s->mpos;
     m1->step = 0;
-    m1->pad = 0;
+    m1->pad = s->pad;
     s->mpos += 1;
   }
 }
@@ -315,7 +322,10 @@ void mtp_merge_rows(const bf16* h, const bf16* e, int T, bf16* X, cudaStream_t s
 void select_row(const SpecDev* s, const bf16* rows, int stride, bf16* out, cudaStream_t st) {
   launch_pdl(select_row_kernel, dim3(1), dim3(1024), 0, st, s, rows, stride, out);
 }
-void draft_pick(SpecDev* s, const bf16* logits, int mode, int nv, cudaStream_t st) { launch_pdl(draft_pick_kernel, dim3(1), dim3(1024), 0, st, s, logits, mode, nv); }
+void draft_pick(SpecDev* s, const bf16* logits, int mode, int nv, const int32_t* map, cudaStream_t st) {
+  launch_pdl(draft_pick_kernel, dim3(1), dim3(1024), 0, st, s, logits, mode, nv, map);
+}
+void gather_rows(const bf16* W, const int32_t* ids, int n, bf16* out, cudaStream_t st) { gather_rows_kernel<<<n, 256, 0, st>>>(W, ids, out); }
 void mtp_catch_ctl(SpecDev* s, FastCtl* mctl, const int32_t* a, int T, cudaStream_t st) { launch_pdl(mtp_catch_ctl_kernel, dim3(1), dim3(32), 0, st, s, mctl, a, T); }
 void mtp_chain_arm(SpecDev* s, cudaStream_t st) { launch_pdl(mtp_chain_arm_kernel, dim3(1), dim3(32), 0, st, s); }
 void mtp_chain_ctl(SpecDev* s, FastCtl* m1, cudaStream_t st) { launch_pdl(mtp_chain_ctl_kernel, dim3(1), dim3(32), 0, st, s, m1); }

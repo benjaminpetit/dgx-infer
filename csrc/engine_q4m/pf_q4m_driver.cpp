@@ -372,7 +372,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
     pp.q_norm = q.q_norm.as<bf16>();
     pp.k_norm = q.k_norm.as<bf16>();
     pp.iq_norm = q.iq_norm.as<bf16>();
-    pp.rope_cs = P.rope.as<float>();
+    pp.rope_cs = vis_rope_cs(P.rope.as<float>());  // phase V: the sequence's mRoPE table when the prompt has images
     pp.pos0 = pos0;
     pp.T = T;
     pp.eps = c_.eps;
@@ -394,7 +394,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
     if (pos0 == 0) have = 0;
     const int nb_new = (pos0 + T) / 4;
     if (have > pos0 / 4) have = pos0 / 4;  // stale entries beyond the start of this chunk are recomputed
-    pf_qsa_compress(c.raw.as<bf16>(), q.ik_norm.as<bf16>(), P.rope.as<float>(), have, nb_new, c_.eps, ckb.as<bf16>(), 0);
+    pf_qsa_compress(c.raw.as<bf16>(), q.ik_norm.as<bf16>(), vis_rope_cs(P.rope.as<float>()), have, nb_new, c_.eps, ckb.as<bf16>(), 0);
     have = nb_new;
   }
   DeviceBuffer& ckb = P.ck[L];
@@ -656,6 +656,7 @@ void Engine::prefill(const std::vector<int64_t>& ids, int start, int chunk, int 
     const int n = std::min(CH, T - c0);
     std::vector<int64_t> sub(ids.begin() + c0, ids.begin() + c0 + n);
     pf_chunk_begin(ids, (size_t)c0, n, CH);
+    vis_inject(P.X, sp + c0, n, 0);  // phase V (no-op for text)
     int L = 0;
     pf_chunk_layers(sub, sp + c0, n, L, c_.n_layers);
     last_n = n;
@@ -734,7 +735,7 @@ void Engine::moe_fast(int L, const std::vector<uint16_t>& xh, int T, std::vector
 // ---- Q8 (pf_q4m_mtp.cpp): read access to the latest chunk's pre-mixer state and the rope table, for the fast drafter prefill
 Engine::PfHandle Engine::pf_handle() {
   if (!pf_) throw std::runtime_error("pf_handle: no prefill context");
-  return PfHandle{pf_->X, pf_->rope.as<float>()};
+  return PfHandle{pf_->X, vis_rope_cs(pf_->rope.as<float>())};  // phase V: the drafter rows use the sequence's positions too
 }
 
 // ---- Q8 (prefix cache): after a snapshot restore the compressed-key cache of the prefill may hold another conversation's blocks; forget them so that the

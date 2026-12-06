@@ -8,6 +8,7 @@
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@ std::map<std::string, double> lx_attn_check(int N, int T, uint32_t seed);
 #include "engine_q4m/ple_q4m_stage.hpp"
 #include "engine_q4m/session.hpp"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/vis_q4m.hpp"  // phase V
 #include "engine_q4m/weights.hpp"
 
 namespace nb = nanobind;
@@ -130,6 +132,47 @@ q4m::Engine::SamplingParams mk_sp(float temperature, int top_k, float top_p, flo
   sp.seed = seed;
   return sp;
 }
+// ---- phase V helpers: images for the Engine-level entry points: [(offset, gh, gw, feat)], gh x gw = the TOKEN grid, feat = uint16 (bf16 bits) [gh * gw][2048]
+std::shared_ptr<std::vector<q4m::SeqImage>> mk_seq_images(const nb::list& l) {
+  auto v = std::make_shared<std::vector<q4m::SeqImage>>();
+  for (auto it : l) {
+    nb::tuple t = nb::cast<nb::tuple>(it);
+    if (t.size() != 4) throw std::runtime_error("images: (offset, gh, gw, feat) expected");
+    q4m::SeqImage si;
+    si.offset = nb::cast<int>(t[0]);
+    si.gh = nb::cast<int>(t[1]);
+    si.gw = nb::cast<int>(t[2]);
+    if (!t[3].is_none()) {
+      auto a = nb::cast<nb::ndarray<const uint16_t, nb::c_contig, nb::device::cpu>>(t[3]);
+      if (si.gh < 1 || si.gw < 1 || a.size() != (size_t)si.gh * si.gw * q4m::H) throw std::runtime_error("images: feat must be uint16 [gh * gw][2048]");
+      auto b = std::make_shared<DeviceBuffer>(DeviceBuffer::alloc(a.size() * 2));
+      CUDA_CHECK(cudaMemcpy(b->ptr, a.data(), a.size() * 2, cudaMemcpyHostToDevice));
+      si.feat = b;
+    }
+    v->push_back(std::move(si));
+  }
+  return v;
+}
+// images of a served request: [(offset, grid_h, grid_w, key, pixels)], grid = the PATCH grid, pixels = float32 [grid_h * grid_w][1536]
+std::vector<q4m::ImageIn> mk_images_in(const nb::object& o) {
+  std::vector<q4m::ImageIn> v;
+  if (o.is_none()) return v;
+  for (auto it : nb::cast<nb::list>(o)) {
+    nb::tuple t = nb::cast<nb::tuple>(it);
+    if (t.size() != 5) throw std::runtime_error("images: (offset, grid_h, grid_w, key, pixels) expected");
+    q4m::ImageIn im;
+    im.offset = nb::cast<int>(t[0]);
+    im.gh = nb::cast<int>(t[1]);
+    im.gw = nb::cast<int>(t[2]);
+    im.key = nb::cast<uint64_t>(t[3]);
+    auto a = nb::cast<nb::ndarray<const float, nb::c_contig, nb::device::cpu>>(t[4]);
+    if (im.gh < 2 || im.gw < 2 || a.size() != (size_t)im.gh * im.gw * q4m::VIS_PIX) throw std::runtime_error("images: pixels must be float32 [grid_h * grid_w][1536]");
+    im.pixels = std::make_shared<std::vector<float>>(a.data(), a.data() + a.size());
+    v.push_back(std::move(im));
+  }
+  return v;
+}
+
 q4m::Engine::SpecOpts mk_spec_opts(int k, float tau, bool graph, bool pdl, int max_new, const std::vector<int>& stop, int chunk, float temperature, int top_k,
                                    float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
   q4m::Engine::SpecOpts o;
@@ -226,6 +269,7 @@ bool ngram_opt(q4m::EngineConfig& c, const std::string& k, nb::handle v) {
 
 struct PyEngine {
   std::unique_ptr<q4m::Engine> e;
+  std::shared_ptr<std::vector<q4m::SeqImage>> pend;  // phase V: images of the next spec_begin / spec_generate / spec_begin_slot (set_images)
   PyEngine(const std::string& dir, std::vector<int> layers, bool ple, bool mtp, bool experts, bool lm_head, int max_seq, bool kv_fp8, int moe_mode,
            int arena_mib, const nb::dict& ngram = nb::dict()) {
     q4m::EngineConfig c;
@@ -239,6 +283,10 @@ struct PyEngine {
     c.moe_mode = moe_mode;
     c.arena_mib = (size_t)arena_mib;
     for (auto kv : ngram) {  // PLE offload options (ngram_mode, ngram_sidecar, ngram_threads, ngram_lru_mib, ngram_early, ngram_direct, ngram_timeout_ms)
+      if (nb::cast<std::string>(kv.first) == "vision") {  // phase V: load the vision tower
+        c.load_vision = nb::cast<int>(kv.second) != 0;
+        continue;
+      }
       if (!ngram_opt(c, nb::cast<std::string>(kv.first), kv.second)) throw std::runtime_error("unknown ngram option " + nb::cast<std::string>(kv.first));
     }
     nb::gil_scoped_release rel;
@@ -262,6 +310,7 @@ struct ServeEngine {
   int compute_chunk = 1024;  // Q9b
   int pf_jump = 1;           // Q9b
   int pf_overlap = 0;        // Q9b
+  double vis_budget = 20.0;  // phase V
   explicit ServeEngine(std::unique_ptr<q4m::Engine> x) : e(std::move(x)) {}
   q4m::Runner& run() {
     if (closed) throw q4m::EngineUnavailable("the engine is shut down");
@@ -275,16 +324,37 @@ struct ServeEngine {
       runner->set_compute_chunk(compute_chunk);
       runner->set_pf_jump(pf_jump);
       runner->set_pf_overlap(pf_overlap);
+      runner->set_vis_budget_ms(vis_budget);
     }
     return *runner;
   }
 };
 constexpr int kServeMargin = 64;  // rows the engine keeps beyond the served context (spec_begin's 16-row margin, block alignment)
+// Speed hunt: the draft-vocabulary order file (tools/q4m_cuda/q4m_draft_order.py): "DGXIDVO1", u32 vocab, u32 n, n x u32 ids
+std::vector<int32_t> read_draft_order(const std::string& path) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) throw std::runtime_error("draft_order: cannot open " + path);
+  char magic[8];
+  uint32_t hdr[2] = {0, 0};
+  std::vector<int32_t> ids;
+  bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "DGXIDVO1", 8) == 0 && std::fread(hdr, 4, 2, f) == 2 && hdr[0] == (uint32_t)q4m::VOCAB &&
+            hdr[1] >= 1024 && hdr[1] <= (uint32_t)q4m::VOCAB;
+  if (ok) {
+    ids.resize(hdr[1]);
+    ok = std::fread(ids.data(), 4, hdr[1], f) == hdr[1];
+  }
+  std::fclose(f);
+  if (!ok) throw std::runtime_error("draft_order: " + path + " is not a draft-order file for this vocabulary");
+  return ids;
+}
+
 ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
   q4m::EngineConfig c;
   int served = 8192, draft_vocab = 65536, vocab_valid = 248077, n_slots = 1, slot_ctx = 131072, dpc = 2, cchunk = 1024, pfj = 1, pfo = 0, grow = 8192;
-  double share = 1.0, share_free = 0.3;
+  double share = 1.0, share_free = 0.3, vis_budget = 20.0;
   bool nomove = false;  // review fixes (L4): vocab_valid; Q9: slots, slot_ctx, decode_per_chunk
+  std::string dv_order;  // speed hunt: draft-order file ("" = id order)
+  bool lanes = true;     // speed hunt: attention lanes in the batched cycle
   for (auto kv : o) {
     const std::string k = nb::cast<std::string>(kv.first);
     if (k == "max_seq") served = nb::cast<int>(kv.second);
@@ -296,6 +366,8 @@ ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
     }
     else if (k == "moe_mode") c.moe_mode = nb::cast<int>(kv.second);
     else if (k == "draft_vocab") draft_vocab = nb::cast<int>(kv.second);
+    else if (k == "draft_order") dv_order = nb::cast<std::string>(kv.second);
+    else if (k == "attn_lanes") lanes = nb::cast<int>(kv.second) != 0;
     else if (k == "slots") n_slots = nb::cast<int>(kv.second);
     else if (k == "slot_ctx") slot_ctx = nb::cast<int>(kv.second);
     else if (k == "decode_per_chunk") dpc = nb::cast<int>(kv.second);
@@ -307,6 +379,8 @@ ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
     else if (k == "grow_reserve") grow = nb::cast<int>(kv.second);      // review 2 (H2)
     else if (k == "no_move") nomove = nb::cast<int>(kv.second) != 0;    // review 2 (H2) test seam
     else if (k == "vocab_valid") vocab_valid = nb::cast<int>(kv.second);
+    else if (k == "vision") c.load_vision = nb::cast<int>(kv.second) != 0;  // phase V: load the vision tower (image input)
+    else if (k == "vis_budget_ms") vis_budget = nb::cast<double>(kv.second);
     else if (ngram_opt(c, k, kv.second)) {  // PLE offload
     } else throw std::runtime_error("unknown engine option '" + k + "' (max_seq, kv_fmt, arena_mib, moe_mode, draft_vocab, vocab_valid, slots, slot_ctx, decode_per_chunk, decode_share, decode_share_free, grow_reserve, compute_chunk, pf_jump, pf_overlap, ngram_*)");
   }
@@ -322,6 +396,8 @@ ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
   {
     nb::gil_scoped_release rel;
     e = std::make_unique<q4m::Engine>(dir, c);
+    if (!dv_order.empty()) e->set_draft_order(read_draft_order(dv_order));  // before slots_init / batch_warm (graphs)
+    e->set_attn_lanes(lanes);
   }
   if (n_slots > 1) {
     nb::gil_scoped_release rel;
@@ -339,6 +415,7 @@ ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
   w->dec_free = share_free;
   w->grow_reserve = grow;
   w->no_move = nomove;
+  w->vis_budget = vis_budget;
   return w;
 }
 }  // namespace
@@ -574,9 +651,50 @@ NB_MODULE(_dgxi_q4m, m) {
       })
       // ---- end Q4 ----
       // ---- Q5 MTP speculative decoding (spec.cpp) ----
+      // ---- phase V: image input (vis_q4m.*) ----
+      .def("vision_loaded", [](PyEngine& p) { return p.e->vision() != nullptr; })
+      .def("vision_encode", [](PyEngine& p, F32 pixels, int gh, int gw, bool tap, double budget_ms) {
+        q4m::VisionTower* vt = p.e->vision();
+        if (!vt) throw std::runtime_error("vision_encode: the vision tower is not loaded (ngram={'vision': 1})");
+        if (gh < 2 || gw < 2 || pixels.size() != (size_t)gh * gw * q4m::VIS_PIX) throw std::runtime_error("vision_encode: pixels must be float32 [gh * gw][1536]");
+        std::shared_ptr<q4m::VisionTower::Job> job;
+        std::vector<uint16_t> out;
+        {
+          nb::gil_scoped_release rel;
+          job = vt->begin(pixels.data(), gh, gw, tap);
+          while (!vt->step(*job, budget_ms)) {
+          }
+          out.resize((size_t)job->ntok * q4m::VIS_OUT);
+          CUDA_CHECK(cudaMemcpy(out.data(), job->out.ptr, out.size() * 2, cudaMemcpyDeviceToHost));
+        }
+        nb::dict info;
+        info["gpu_ms"] = job->gpu_ms;
+        info["steps"] = job->steps;
+        info["ntok"] = job->ntok;
+        nb::dict taps;
+        for (auto& kv : job->taps) taps[kv.first.c_str()] = np16(kv.second, {kv.second.size() / (size_t)(kv.first == "out" ? q4m::VIS_OUT : q4m::VIS_H), (size_t)(kv.first == "out" ? q4m::VIS_OUT : q4m::VIS_H)});
+        return nb::make_tuple(np16(out, {(size_t)job->ntok, (size_t)q4m::VIS_OUT}), info, taps);
+      }, nb::arg("pixels"), nb::arg("gh"), nb::arg("gw"), nb::arg("tap") = false, nb::arg("budget_ms") = 1e9)
+      // images of the NEXT spec_begin / spec_generate / spec_begin_slot: [(offset, gh, gw, feat)] with the token grid and bf16 features
+      .def("set_images", [](PyEngine& p, nb::list images) { p.pend = images.size() ? mk_seq_images(images) : nullptr; }, nb::arg("images"))
+      // positions right now on the bound slot (for prefill() / forward() / fast_* without spec_begin); reset() clears them
+      .def("vis_seq_set", [](PyEngine& p, nb::list images, int T) {
+        auto v = mk_seq_images(images);
+        p.e->vis_seq_set(*v, T);
+      }, nb::arg("images"), nb::arg("T"))
+      .def("vis_rope_off", [](PyEngine& p) { return p.e->vis_rope_off(); })
+      .def("vis_positions", [](PyEngine& p) {
+        std::vector<int32_t> v = p.e->vis_positions();
+        return make_np<int32_t>(v.data(), {v.size() / 3, (size_t)3});
+      })
+      // ---- end phase V ----
       .def("spec_begin", [](PyEngine& p, I64 prompt, int k, float tau, bool graph, bool pdl, int max_new, std::vector<int> stop, int chunk, float temperature,
                             int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
         auto o = mk_spec_opts(k, tau, graph, pdl, max_new, stop, chunk, temperature, top_k, top_p, min_p, rep, pres, freq, seed, draft_vocab);
+        if (p.pend) {  // phase V
+          o.images = p.pend;
+          p.pend.reset();
+        }
         nb::gil_scoped_release rel;
         return (int64_t)p.e->spec_begin(vec64(prompt), o);
       }, nb::arg("prompt"), nb::arg("k") = 3, nb::arg("tau") = 0.f, nb::arg("graph") = true, nb::arg("pdl") = true, nb::arg("max_new") = 256,
@@ -599,6 +717,10 @@ NB_MODULE(_dgxi_q4m, m) {
       .def("spec_generate", [](PyEngine& p, I64 prompt, int k, float tau, bool graph, bool pdl, int max_new, std::vector<int> stop, int chunk, float temperature,
                                int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
         auto o = mk_spec_opts(k, tau, graph, pdl, max_new, stop, chunk, temperature, top_k, top_p, min_p, rep, pres, freq, seed, draft_vocab);
+        if (p.pend) {  // phase V
+          o.images = p.pend;
+          p.pend.reset();
+        }
         std::vector<int32_t> r;
         {
           nb::gil_scoped_release rel;
@@ -653,6 +775,11 @@ NB_MODULE(_dgxi_q4m, m) {
         return make_np<int32_t>(c.data(), {c.size()});
       })
       .def("set_vocab_valid", [](PyEngine& p, int v) { p.e->set_vocab_valid(v); })
+      .def("set_attn_lanes", [](PyEngine& p, bool on) { p.e->set_attn_lanes(on); })
+      .def("set_draft_order", [](PyEngine& p, const std::string& path) {
+        p.e->set_draft_order(path.empty() ? std::vector<int32_t>() : read_draft_order(path));
+        return p.e->draft_order_size();
+      }, nb::arg("path"))
       .def("vocab_valid", [](PyEngine& p) { return p.e->vocab_valid(); })
       .def("sampler_fast_stats", [](PyEngine&, bool reset) {
         unsigned long long o[8];
@@ -745,6 +872,10 @@ NB_MODULE(_dgxi_q4m, m) {
       .def("spec_begin_slot", [](PyEngine& p, int slot, I64 prompt, int k, float tau, bool graph, bool pdl, int max_new, std::vector<int> stop, int chunk,
                                  float temperature, int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, int draft_vocab) {
         auto o = mk_spec_opts(k, tau, graph, pdl, max_new, stop, chunk, temperature, top_k, top_p, min_p, rep, pres, freq, seed, draft_vocab);
+        if (p.pend) {  // phase V
+          o.images = p.pend;
+          p.pend.reset();
+        }
         nb::gil_scoped_release rel;
         p.e->slot_bind(slot);
         return (int64_t)p.e->spec_begin(vec64(prompt), o);
@@ -872,6 +1003,11 @@ NB_MODULE(_dgxi_q4m, m) {
         d["batch_cycles"] = st.batch_cycles;
         d["prefill_chunks"] = st.prefill_chunks;
         d["prefill_wait_ms"] = st.prefill_wait_ms;
+        d["images"] = st.images;  // phase V
+        d["images_encoded"] = st.images_encoded;
+        d["image_tokens"] = st.image_tokens;
+        d["vision_steps"] = st.vision_steps;
+        d["vision_ms"] = st.vision_ms;
         // ---- end Q9
         d["cycles"] = st.cycles;
         d["emitted"] = st.emitted;
@@ -890,7 +1026,7 @@ NB_MODULE(_dgxi_q4m, m) {
       .def_static("load", &serve_load, nb::arg("model_dir"), nb::arg("opts") = nb::dict(), nb::rv_policy::take_ownership)
       .def("start", [](ServeEngine& w, I32 t, int max_new, std::vector<int32_t> stop, bool spec, int spec_k, std::optional<bool> graph, float temperature,
                        int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, bool use_cache, std::vector<int> snap_at,
-                       int logprobs, bool digest, int slot) {
+                       int logprobs, bool digest, int slot, nb::object images) {
         if (!spec) throw std::runtime_error("start: spec=False (plain decoding) is not supported: the engine always decodes speculatively");  // review 3 (q10 M3): it was silently ignored
         q4m::GenRequest r;
         r.snap_at = std::move(snap_at);  // Q8: floored to the chunk grid by the Runner
@@ -905,11 +1041,13 @@ NB_MODULE(_dgxi_q4m, m) {
         r.graph = graph ? *graph : true;
         r.use_cache = use_cache;
         r.draft_vocab = w.draft_vocab;
+        r.images = mk_images_in(images);  // phase V
         return w.run().submit(std::move(r));
       }, nb::arg("tokens"), nb::arg("max_new"), nb::arg("stop") = std::vector<int32_t>{}, nb::arg("spec") = true, nb::arg("spec_k") = -1,
          nb::arg("graph") = nb::none(), nb::arg("temperature") = 0.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f,
          nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0,
-         nb::arg("use_cache") = true, nb::arg("snap_at") = std::vector<int>{}, nb::arg("logprobs") = -1, nb::arg("digest") = false, nb::arg("slot") = -1)
+         nb::arg("use_cache") = true, nb::arg("snap_at") = std::vector<int>{}, nb::arg("logprobs") = -1, nb::arg("digest") = false, nb::arg("slot") = -1, nb::arg("images") = nb::none())
+      .def("vision_loaded", [](ServeEngine& w) { return w.e->vision() != nullptr; })
       .def("depth", [](ServeEngine& w) { return w.runner ? w.runner->depth() : 0; })
       // ---- Q9 concurrency
       .def("active", [](ServeEngine& w) { return w.runner ? w.runner->active() : 0; })

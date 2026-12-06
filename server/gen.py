@@ -63,6 +63,7 @@ class Gen:
         else:
             self.pipe = OutputPipeline(tok, start_reasoning, stop_strings, stop_ids)
         self.snap_at = getattr(tok, "snap_points", snap_points)(prompt, tok.token_to_id("<|im_start|>"))  # qwen4_moe: Tok4.snap_points
+        self.images = getattr(prompt, "images", None)  # qwen4_moe image input (server/vision_api_q4m.py:Q4mPrompt); a plain list of ids has none
         self.sess = None
         self.state = SESS_QUEUED
         self.finish = None  # pipeline finish reason
@@ -75,7 +76,12 @@ class Gen:
     def start(self):
         """Raises Overloaded / NotReady (mapped by the caller)."""
         kw = {} if self.logprobs is None else {"logprobs": self.logprobs}
+        if self.images:
+            kw["images"] = list(self.images)
         self.sess = self.host.start(self.prompt, self.max_new, self.stop_ids, self.sampling, snap_at=self.snap_at, **kw)
+        if self.images:  # qwen4_moe: the pixels (up to GBs) now belong to the engine; the handler keeps `ids` alive for the whole stream, so drop ours
+            self.images = None
+            self.prompt.images = ()
 
     def abort(self):
         """H1/C9: cancel the engine session unless it already finished (idempotent). A request that started a session

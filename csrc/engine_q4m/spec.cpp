@@ -22,8 +22,10 @@ namespace {
 using clk = std::chrono::steady_clock;
 double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
 
-// auto-K cost model (ms), measured on the box (docs/qwen4_results.md Q5): cycle(K) = kCycBase + K * (kRowMs + kChainMs + lm_head(draft vocab))
-constexpr double kCycBase = 18.5, kRowMs = 3.6, kChainMs = 0.8;
+// auto-K cost model (ms), measured on the box: cycle(K) = kCycBase + lm + K * (kRowMs + kChainMs + lm), lm = one drafter lm_head over the draft vocabulary.
+// Speed hunt recalibration after the Q10 row kernels (docs/qwen4_results.md "Speed hunt": 23.8 / 28.4 / 32.8 ms at K = 1 / 2 / 3, 128 context, 65536-row draft
+// vocabulary; 25.1 / 30.4 / 35.5 at 8K). The Q5 constants (18.5 + K * (3.6 + 0.8 + lm)) overstated a row by 1 ms and kept auto-K at K = 1 where K = 2 is faster.
+constexpr double kCycBase = 18.2, kRowMs = 2.6, kChainMs = 0.8;
 
 // per-stage GPU timing (spec_profile): eager launches with an event after each stage; off in normal runs
 bool g_prof = false;
@@ -110,6 +112,8 @@ void Engine::spec_alloc() {
     B.oq = S.take<bf16>((size_t)TMAX * 4096);
     B.sel = S.take<int32_t>(2052);
     B.attn_part = S.take<float>(ATTN_PART_ROW);
+    B.selL = S.take<int32_t>((size_t)ATTN_LANES * 2052);
+    B.partL = S.take<float>((size_t)ATTN_LANES * ATTN_PART_ROW);
     B.rlog = S.take<bf16>((size_t)TMAX * 264);
     B.ids = S.take<int32_t>((size_t)TMAX * 8);
     B.wts = S.take<float>((size_t)TMAX * 8);
@@ -281,8 +285,8 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     rfinish(p);
     rgemv(p, s);
   PROF("qsa_gemv");
-    for (int t = 0; t < T; ++t) {  // the T = 1 attention kernels, row by row in stream order (row t reads the cache rows written by rows < t)
-      AttnPrepArgs ap{};
+    auto row_args = [&](int t, int32_t* sel, float* part, AttnPrepArgs& ap, SelArgs& sa, AttnArgs& aa) {
+      ap = AttnPrepArgs{};
       ap.ctl = ctl + t;
       ap.qg = B.qg + (size_t)t * NQ * HD * 2;
       ap.k = B.kk + (size_t)t * NKV * HD;
@@ -302,21 +306,43 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
       ap.fp8 = fp8;
       ap.ks = q.k_scale;
       ap.vs = q.v_scale;
-      attn_prep(ap, s);
-      SelArgs sa{ctl + t, ap.iqq, ck, B.sel, cfg_.max_seq, f.sel_ws.as<float>()};  // LX: ws
-      qsa_select(sa, s);
-      AttnArgs aa{};
+      sa = SelArgs{ctl + t, ap.iqq, ck, sel, cfg_.max_seq, f.sel_ws.as<float>()};  // LX: ws
+      aa = AttnArgs{};
       aa.q = ap.qn;
       aa.gate = ap.gate;
       aa.kc = c.kc.ptr;
       aa.vc = c.vc.ptr;
-      aa.sel = B.sel;
-      aa.part = B.attn_part;
+      aa.sel = sel;
+      aa.part = part;
       aa.fp8 = fp8;
       aa.scale = (float)(0.0625 * (fp8 ? (double)q.k_scale : 1.0));
       aa.vs = fp8 ? q.v_scale : 1.0f;
       aa.ao = B.ao + (size_t)t * NQ * HD;
-      attn_decode(aa, s);
+    };
+    if (attn_lanes_ && T >= 2 && T <= ATTN_LANES && !sel_needs_long()) {
+      // Speed hunt (attention lanes): the T prep launches stay in stream order (row t's compressed key reads the raw keys of the rows before it); select / split /
+      // combine of row t read only cache rows and compressed blocks at or below position t, which the later preps do not write, so the T rows share one launch per
+      // phase after the last prep (lane = row, own selection / partial scratch). Per row bitwise the per-row launches below. Short-select variant only.
+      SelLanes slv{};
+      AttnLanes al{};
+      for (int t = 0; t < T; ++t) {
+        AttnPrepArgs ap;
+        row_args(t, B.selL + (size_t)t * 2052, B.partL + (size_t)t * ATTN_PART_ROW, ap, slv.a[t], al.a[t]);
+        attn_prep(ap, s);
+      }
+      slv.n = al.n = T;
+      qsa_select_lanes(slv, s);
+      attn_decode_lanes(al, s);
+    } else {
+      for (int t = 0; t < T; ++t) {  // the T = 1 attention kernels, row by row in stream order (row t reads the cache rows written by rows < t)
+        AttnPrepArgs ap;
+        SelArgs sa;
+        AttnArgs aa;
+        row_args(t, B.sel, B.attn_part, ap, sa, aa);
+        attn_prep(ap, s);
+        qsa_select(sa, s);
+        attn_decode(aa, s);
+      }
     }
   PROF("qsa_attn");
     RGemvParams o = base();
@@ -557,10 +583,11 @@ void Engine::spec_launch_verify(int T) {
   lh.xstride = H;
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogits, VOCAB);
-  lh.seg[0].rows = S.nd;  // draft vocabulary: the first S.nd rows of the lm_head
+  lh.seg[0].rows = S.nd;  // draft vocabulary: the first S.nd rows of the lm_head, or of its ordered copy (set_draft_order)
+  if (dv_on(S.nd)) lh.seg[0].w = dv_rows(S.nd);
   rfinish(lh);
   rgemv(lh, s);
-  draft_pick(S.dev, S.mlogits, 0, S.nd, s);
+  draft_pick(S.dev, S.mlogits, 0, S.nd, dv_map(S.nd), s);
   PROF("mtp_lm_draft");
   mtp_chain_arm(S.dev, s);
 }
@@ -579,10 +606,11 @@ void Engine::spec_launch_chain(int) {
   lh.xstride = H;
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogits, VOCAB);
-  lh.seg[0].rows = S.nd;  // draft vocabulary: the first S.nd rows of the lm_head
+  lh.seg[0].rows = S.nd;  // draft vocabulary: the first S.nd rows of the lm_head, or of its ordered copy (set_draft_order)
+  if (dv_on(S.nd)) lh.seg[0].w = dv_rows(S.nd);
   rfinish(lh);
   rgemv(lh, s);
-  draft_pick(S.dev, S.mlogits, 1, S.nd, s);
+  draft_pick(S.dev, S.mlogits, 1, S.nd, dv_map(S.nd), s);
 }
 
 void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), int arg) {
@@ -671,6 +699,21 @@ void Engine::pf_start(const std::vector<int64_t>& prompt, const SpecOpts& o) {
     reset();
     mtp_reset();
   }
+  // phase V: the mRoPE positions of this prompt on the bound slot (cleared for a text-only prompt)
+  if (o.images && !o.images->empty()) {
+    if (!mtp_pf_fast_) {
+      S.active = false;
+      throw std::runtime_error("spec_begin: image prompts need the fast drafter prefill");
+    }
+    try {
+      vis_seq_set(*o.images, T);
+    } catch (...) {
+      S.active = false;
+      throw;
+    }
+  } else {
+    vis_seq_clear();
+  }
   fast_set_pdl(o.pdl);
   f.pdl = o.pdl;
   mtp_pf_begin_stats();
@@ -744,6 +787,7 @@ bool Engine::pf_step_begin() {
   if (!w_.ple.loaded) throw std::runtime_error("prefill: PLE must be loaded");
   if (ple_) ple_clear_err();
   pf_chunk_begin(R.sub, 0, n, n);  // review 2 (q10 M1): the current chunk's reads are queued BEFORE the read-ahead of the next one (it used to queue behind it)
+  vis_inject(const_cast<bf16*>(pf_handle().X), pos_, n, 0);  // phase V: the image rows of the chunk take the vision features (no-op for text)
   if (ple_ && c0 + n < T) {  // PLE offload: the chunk after this one is gathered while this one computes
     const int64_t cx[2] = {c0 + n >= 2 ? prompt[c0 + n - 2] : (int64_t)ple_ctx_[1], prompt[c0 + n - 1]};
     ple_pf_ahead(prompt, (size_t)(c0 + n), pf_step_rows(o, T, CH, c0 + n), cx);
@@ -848,12 +892,14 @@ int32_t Engine::pf_finish() {
   int d0 = 0;
   float best = -INFINITY;
   std::vector<float> lf(VOCAB);
+  const bool dvo = dv_on(S.nd);  // ordered draft vocabulary: position i is token dv_ids_[i] (ties go to the lowest position, as in draft_pick)
   for (int i = 0; i < S.nd; ++i) {
-    uint32_t u = (uint32_t)lg[i] << 16;
+    const int id = dvo ? dv_ids_[i] : i;
+    uint32_t u = (uint32_t)lg[id] << 16;
     std::memcpy(&lf[i], &u, 4);
     if (lf[i] > best) {
       best = lf[i];
-      d0 = i;
+      d0 = id;
     }
   }
   double sum = 0;
@@ -864,12 +910,13 @@ int32_t Engine::pf_finish() {
   {
     AttnCache& mc = kv_.at(c_.n_layers);
     const int nb = T / IDX_G;
-    ck_build(mc.raw.as<bf16>(), nb, w_.mtp.layer.qsa.ik_norm.as<bf16>(), S.mck.as<bf16>(), f.s);
+    vis_ck_build(mc.raw.as<bf16>(), nb, w_.mtp.layer.qsa.ik_norm.as<bf16>(), S.mck.as<bf16>(), f.s);
   }
   CUDA_CHECK(cudaMemcpyAsync(S.mx2, x2.data() + 0, (size_t)H4 * 2, cudaMemcpyHostToDevice, f.s));
   SpecDev h{};
   h.tok = tok0;
   h.pos = T;
+  h.pad = vis_rope_off();  // phase V
   h.par = 0;
   h.c = 0;
   h.ple_ctx[0] = ple_ctx_[0];
@@ -992,7 +1039,7 @@ std::vector<int32_t> Engine::spec_cycle() {
       const double al = (d.acc_pos[k - 1] + kW * kPrior[k - 1]) / (d.try_pos[k - 1] + kW);
       prod *= al;
       e += prod;
-      sc[k] = e / (kCycBase + (double)k * step);
+      sc[k] = e / (kCycBase + lm + (double)k * step);
       if (sc[k] > best) {
         best = sc[k];
         bk = k;
@@ -1078,6 +1125,7 @@ void Engine::spec_test_verify(const std::vector<int32_t>& toks, int force_c, boo
   SpecDev h{};
   h.tok = toks[0];
   h.pos = pos_;
+  h.pad = vis_rope_off();  // phase V
   h.par = 0;
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
@@ -1122,12 +1170,13 @@ void Engine::spec_test_mtp(const std::vector<int32_t>& ids, const std::vector<ui
   if (T < 1 || T > 8) throw std::runtime_error("spec_test_mtp: 1..8 rows");
   CUDA_CHECK(cudaDeviceSynchronize());
   AttnCache& mc = kv_.at(c_.n_layers);
-  ck_build(mc.raw.as<bf16>(), pos0 / IDX_G, w_.mtp.layer.qsa.ik_norm.as<bf16>(), S.mck.as<bf16>(), f.s);
+  vis_ck_build(mc.raw.as<bf16>(), pos0 / IDX_G, w_.mtp.layer.qsa.ik_norm.as<bf16>(), S.mck.as<bf16>(), f.s);
   std::vector<FastCtl> hc(T);
   for (int t = 0; t < T; ++t) {
     hc[t] = FastCtl{};
     hc[t].tok = ids[t];
     hc[t].pos = pos0 + t;
+    hc[t].pad = vis_rope_off();  // phase V
   }
   CUDA_CHECK(cudaMemcpyAsync(S.mctl, hc.data(), sizeof(FastCtl) * T, cudaMemcpyHostToDevice, f.s));
   CUDA_CHECK(cudaMemcpyAsync(S.XA, X4.data(), X4.size() * 2, cudaMemcpyHostToDevice, f.s));
@@ -1214,6 +1263,38 @@ SampDev make_sampdev(const Engine::SamplingParams& sp, int v_valid, int flags_ex
 }  // namespace
 
 void Engine::set_vocab_valid(int v) { vocab_valid_ = std::max(1, std::min(v, VOCAB)); }
+
+void Engine::set_draft_order(const std::vector<int32_t>& ids) {
+  if (spec_ && spec_->active) throw std::runtime_error("set_draft_order: a speculation is active");
+  if (!slots_.empty()) throw std::runtime_error("set_draft_order: call it before slots_init (the slots keep captured graphs)");
+  if (!ids.empty()) {
+    if (!w_.lm_head.w.ptr || w_.lm_head.fmt != WFmt::BF16) throw std::runtime_error("set_draft_order: needs the bf16 lm_head");
+    std::vector<uint8_t> seen((size_t)VOCAB, 0);
+    for (int32_t t : ids) {
+      if (t < 0 || t >= VOCAB || seen[(size_t)t]) throw std::runtime_error("set_draft_order: ids must be distinct and inside the vocabulary");
+      seen[(size_t)t] = 1;
+    }
+  }
+  CUDA_CHECK(cudaDeviceSynchronize());
+  if (spec_) {  // the captured graphs carry the old pointers
+    for (auto& kv : spec_->graphs) cudaGraphExecDestroy(kv.second);
+    spec_->graphs.clear();
+  }
+  for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);
+  bgraphs_.clear();
+  dv_ids_.clear();
+  dv_w_ = DeviceBuffer();
+  dv_map_ = DeviceBuffer();
+  if (ids.empty()) return;
+  const size_t M = ids.size();
+  DevMemTag tag("q4m.draft_order");
+  dv_map_ = DeviceBuffer::alloc(M * 4);
+  dv_w_ = DeviceBuffer::alloc(M * (size_t)H * 2);
+  CUDA_CHECK(cudaMemcpy(dv_map_.ptr, ids.data(), M * 4, cudaMemcpyHostToDevice));
+  gather_rows(w_.lm_head.w.as<bf16>(), static_cast<const int32_t*>(dv_map_.ptr), (int)M, dv_w_.as<bf16>(), nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  dv_ids_ = ids;
+}
 
 void Engine::samp_setup(const SamplingParams& sp, const std::vector<int64_t>& prompt) {
   spec_alloc();
