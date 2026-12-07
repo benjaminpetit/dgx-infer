@@ -82,12 +82,14 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
     k.raw = DeviceBuffer::alloc((size_t)cfg.max_seq * IDX_D * 2);
   }
   ple_hist_ = DeviceBuffer::alloc((size_t)9 * H4 * 2);
+  screen_build();  // SH2: the INT8 screening copy of the lm_head (default on; DGXI_SCREEN_HEAD=0 disables)
   if (cfg.load_vision) vis_ = std::make_unique<VisionTower>(model_dir);  // phase V
   reset();
 }
 
 Engine::~Engine() {
   cudaDeviceSynchronize();
+  screen_report();  // SH2: the screening head's counters (stderr, only when it was used)
   for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);  // review 3 (q10 H12): the batched verify graphs
   bgraphs_.clear();
   ple_close_store();  // PLE offload: bounded shutdown of the sidecar reader (a stalled disk must not hold docker stop)

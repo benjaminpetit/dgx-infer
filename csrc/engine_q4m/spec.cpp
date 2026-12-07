@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "engine_q4m/engine.hpp"
+#include "engine_q4m/screen_head.hpp"  // SH2
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/spec.hpp"
@@ -522,7 +523,7 @@ void Engine::spec_launch_verify(int T) {
   g.am_val = S.am_val;
   g.am_idx = S.am_idx;
   g.am_stride = AMS;
-  const int nblk = rgemv(g, s);
+  const int nblk = scr_cur_ ? scr_verify(g, s, T) : rgemv(g, s);  // SH2: screened lm_head (graph key bit 15 (32768))
   PROF("lm_head");
   if (S.sampling) {  // exact rejection sampling: processed distributions of the T rows, accept with p(draft), residual / bonus draws
     SampArgs sa{};
@@ -663,6 +664,7 @@ void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), in
     (this->*launch)(arg);
     return;
   }
+  if (scr_cur_) key |= 1 << 15;  // SH2: the screened-head variant of the graph
   if (S.gpdl != f.pdl || S.gfp8 != kv_fp8_ || S.gnd != S.nd) {
     for (auto& kv : S.graphs) cudaGraphExecDestroy(kv.second);
     S.graphs.clear();
@@ -681,6 +683,8 @@ void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), in
       throw;
     }
     CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
+    static const bool glog = std::getenv("DGXI_GRAPH_LOG") != nullptr;  // A2 debug: one line per captured spec graph (to see that warm-up captured every key)
+    if (glog) std::fprintf(stderr, "dgxi: spec graph captured key=%d slot=%d\n", key, cur_);
     cudaGraphExec_t e;
     { const cudaError_t ie_ = cudaGraphInstantiate(&e, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
     cudaGraphDestroy(g);
@@ -781,7 +785,7 @@ void Engine::pf_start(const std::vector<int64_t>& prompt, const SpecOpts& o) {
     } else if (!df_owner_busy()) {
       S.df = true;
       df_owner_slot_ = cur_;
-      S.df_k = o.k > 0 ? std::min(o.k, 7) : 3;
+      S.df_k = o.k > 0 ? std::min(o.k, 7) : (df_adapt_kq(o) > 0 ? df_adapt_kq(o) : 3);  // A2: the query width of an adaptive request
       if (o.resume > 0) df_ring_restore(*o.df_ring);  // S4
     }
   }
@@ -1092,6 +1096,7 @@ std::vector<int32_t> Engine::spec_cycle() {
   const int vb = shortp ? 256 : 0;
   SelLongGuard sel_guard(!shortp);
   try {
+    ScrScope scr_scope_(scr_cur_, scr_ok(S.o, S.sampling));  // SH2
     spec_run_graph(T + (S.sampling ? 32 : 0) + vb + (spec_m1_on(S) ? 1024 : 0), o.graph, &Engine::spec_launch_verify, T);
   } catch (...) {
     ple_release_late();  // review 3 (q10 M2): an eager launch that threw after layer 1 left a kernel spinning on the late-staging flag

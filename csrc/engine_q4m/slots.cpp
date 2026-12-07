@@ -61,6 +61,9 @@ void Engine::slot_swap(Slot& s) {
     std::swap(f.gexec, x.gexec);
     std::swap(f.g_pdl_key, x.g_pdl_key);
     std::swap(f.g_fp8_key, x.g_fp8_key);
+    std::swap(f.gexec_s, x.gexec_s);  // SH2
+    std::swap(f.gs_pdl_key, x.gs_pdl_key);
+    std::swap(f.gs_fp8_key, x.gs_fp8_key);
   }
   if (pf_) pf_slot_swap(x);
   if (spec_) {

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "engine_q4m/dflash_policy.hpp"
 #include "engine_q4m/dflash_sample.hpp"
 #include "engine_q4m/fast_common.cuh"
 #include "loader/common.hpp"
@@ -69,6 +70,7 @@ __global__ void __launch_bounds__(512) df_walk_samp_kernel(const DfWalkSampArgs 
         mx = fmaxf(mx, x[i]);
       }
       int pick = 0;
+      float cmax = 0.f;  // A3: max q_s = 1 / Z, taken from q_s BEFORE the draw (C1: no d_s, no q_s(d_s)); 0 when every candidate is masked
       float* qrow = A.q + (size_t)s * A.qstride;
       if (mx > -INFINITY) {
         if (sp.min_p > 0.f)
@@ -101,6 +103,7 @@ __global__ void __launch_bounds__(512) df_walk_samp_kernel(const DfWalkSampArgs 
           e[i] = x[i] > -INFINITY ? expf(x[i] - mx) : 0.f;
           Z += e[i];
         }
+        cmax = Z > 0.f ? 1.0f / Z : 0.f;  // the largest e is exp(0) = 1 (the maximum survives min_p / top_k / top_p), so max q = 1 / Z (assumes distinct candidate ids; exactness does not depend on it, only the feature value)
         const float target = df_philox_u(sp.seed, (uint32_t)(pos0 + s + 1), PH_DFDRAFT) * Z;
         float acc = 0.f;
         int last = -1;
@@ -122,7 +125,7 @@ __global__ void __launch_bounds__(512) df_walk_samp_kernel(const DfWalkSampArgs 
       chosen = pick;
       a.idx[s] = pick;
       a.draft[s] = a.cand_tok[s * DF_KSEL + pick];
-      a.conf[s] = 1.0f;
+      a.conf[s] = cmax;  // A3: the width policy's feature (dflash_policy.hpp df_policy_n_conf); no other reader of DFlash's conf (conf_tau is 0)
     }
     __syncthreads();
     prev = a.cand_tok[s * DF_KSEL + chosen];
@@ -152,6 +155,15 @@ struct DfTrial {
   const uint32_t* pbits;
   unsigned long long *h1, *h2, *hc, *ctr;
   int32_t* rec;
+  // A3: adaptive verify width. The verify of every width n = nmin .. K (T = n + 1) runs on a copy of the walk's SpecDev (same q rows, same drafts, same Philox
+  // positions); the width rule then picks the variant that the rule's n selects. That is exactly the cycle the engine would run with that n (the verifier's
+  // uniforms are keyed by position, not by T), and no production kernel is edited or given a device-side width.
+  int rule, nmin;
+  float tau, cpar;
+  SpecDev* wdev;
+  int32_t* recv;  // [variant][which][10]
+  int32_t* nsel;  // [2] the width chosen per cycle (read by the hysteresis control only)
+  unsigned long long *h3, *hn;
 };
 __global__ void dft_begin_kernel(SpecDev* s, const unsigned long long* ctr, int which) {
   if (threadIdx.x != 0) return;
@@ -168,23 +180,48 @@ __global__ void dft_vtok_kernel(const SpecDev* s, int32_t* vtok, int K) {
   vtok[0] = 0;
   for (int r = 0; r < K; ++r) vtok[r + 1] = s->draft[r];
 }
-__global__ void dft_collect_kernel(const SpecDev* s, const int32_t* tok_out, int32_t* rec, int which) {
+__global__ void dft_collect_kernel(const SpecDev* s, const int32_t* tok_out, int32_t* rec, int slot) {
   if (threadIdx.x != 0) return;
-  rec[which * 10] = s->n_acc;
-  for (int i = 0; i < 9; ++i) rec[which * 10 + 1 + i] = tok_out[i];
+  rec[slot * 10] = s->n_acc;
+  for (int i = 0; i < 9; ++i) rec[slot * 10 + 1 + i] = tok_out[i];
 }
-__global__ void dft_final_kernel(const int32_t* rec, int V, unsigned long long* h1, unsigned long long* h2, unsigned long long* hc, unsigned long long* ctr) {
+// The width rule (DfRule in dflash_sample.hpp). P1 is the production function; the others are negative controls that violate a condition of plan 4.3 on purpose.
+__global__ void dft_select_kernel(const SpecDev* s, const float* q, int V, int K, int rule, float tau, float cpar, int nmin, int which, int32_t* nsel,
+                                  const int32_t* recv, int32_t* rec, unsigned long long* hn) {
+  if (threadIdx.x != 0) return;
+  int n = K;
+  if (rule == DF_RULE_P1 || rule == DF_RULE_NEG_HYST || rule == DF_RULE_NEG_LATER) n = df_policy_n_conf(s->conf, K, tau);
+  if (rule == DF_RULE_NEG_QD) {
+    n = K;
+    for (int j = 1; j <= K; ++j) {
+      if (q[(size_t)(j - 1) * V + s->draft[j - 1]] < cpar) {  // uses q_j(d_j): C1 violated
+        n = j - 1;
+        break;
+      }
+    }
+    n = max(1, n);
+  }
+  if (rule == DF_RULE_NEG_HYST && which == 1) n = min(n, max(1, nsel[0] - 2));  // C2 violated: carries the previous width (which saw d_{<= n1}, sharing uniforms with this cycle's drafts)
+  if (rule == DF_RULE_NEG_LATER && n >= 2 && n < K && s->conf[n] < cpar) n -= 1;  // conf[n] = max q of row n + 1 = a function of d_n: C1 violated
+  nsel[which] = n;
+  const int v = n - nmin;
+  for (int i = 0; i < 10; ++i) rec[which * 10 + i] = recv[(v * 2 + which) * 10 + i];
+  if (which == 0) atomicAdd(&hn[n], 1ull);
+}
+__global__ void dft_final_kernel(const int32_t* rec, int V, unsigned long long* h1, unsigned long long* h2, unsigned long long* hc, unsigned long long* h3,
+                                 unsigned long long* ctr) {
   if (threadIdx.x != 0) return;
   const int t0 = rec[1];
   const int t1 = rec[0] >= 1 ? rec[2] : rec[11];  // the second token: from the first cycle when it accepted a draft, else the first token of the cycle at s = 1
   atomicAdd(&h1[t0], 1ull);
   atomicAdd(&h2[(size_t)t0 * V + t1], 1ull);
   atomicAdd(&hc[rec[0]], 1ull);
+  if (rec[0] == 0 && rec[10] >= 1) atomicAdd(&h3[rec[12]], 1ull);  // A3: the third token, when cycle 1 rejected row 1 and cycle 2 (which starts after it) accepted its row 1
   ctr[0] += 1ull;
 }
 
 void dft_enqueue(const DfTrial& m, cudaStream_t st) {
-  const int T = m.K + 1;
+  const int nv = m.K - m.nmin + 1;
   for (int which = 0; which < 2; ++which) {
     dft_begin_kernel<<<1, 32, 0, st>>>(m.sdev, m.ctr, which);
     cudaMemsetAsync(m.q, 0, (size_t)8 * m.V * 4, st);
@@ -206,35 +243,41 @@ void dft_enqueue(const DfTrial& m, cudaStream_t st) {
     a.qstride = m.V;
     a.posp = &m.sdev->pos;
     df_walk_sample(a, st);
-    dft_vtok_kernel<<<1, 32, 0, st>>>(m.sdev, m.vtok, m.K);
-    SampArgs sa{};
-    sa.logits = m.plog + (size_t)which * m.V;
-    sa.V = m.V;
-    sa.sp = m.sp;
-    sa.counts = m.counts;
-    sa.pbits = m.pbits;
-    sa.vtok = m.vtok;
-    sa.T = T;
-    sa.dev_ctr = m.sdev;
-    sa.pos_fixed = -1;
-    sa.scr = m.scr;
-    sa.pacc = m.pacc;
-    sa.res = m.res;
-    sa.full = m.full;
-    sa.q = m.q;
-    sa.qstride = m.V;
-    sample_rows(sa, st);
-    spec_accept_samp(m.sdev, m.vtok, m.am_tok, T, m.sp, nullptr, m.pacc, m.res, m.full, st);
-    dft_collect_kernel<<<1, 32, 0, st>>>(m.sdev, m.am_tok, m.rec, which);
+    for (int v = 0; v < nv; ++v) {
+      const int T = m.nmin + v + 1;
+      cudaMemcpyAsync(m.wdev, m.sdev, sizeof(SpecDev), cudaMemcpyDeviceToDevice, st);
+      dft_vtok_kernel<<<1, 32, 0, st>>>(m.wdev, m.vtok, m.K);
+      SampArgs sa{};
+      sa.logits = m.plog + (size_t)which * m.V;
+      sa.V = m.V;
+      sa.sp = m.sp;
+      sa.counts = m.counts;
+      sa.pbits = m.pbits;
+      sa.vtok = m.vtok;
+      sa.T = T;
+      sa.dev_ctr = m.wdev;
+      sa.pos_fixed = -1;
+      sa.scr = m.scr;
+      sa.pacc = m.pacc;
+      sa.res = m.res;
+      sa.full = m.full;
+      sa.q = m.q;
+      sa.qstride = m.V;
+      sample_rows(sa, st);
+      spec_accept_samp(m.wdev, m.vtok, m.am_tok, T, m.sp, nullptr, m.pacc, m.res, m.full, st);
+      dft_collect_kernel<<<1, 32, 0, st>>>(m.wdev, m.am_tok, m.recv, v * 2 + which);
+    }
+    dft_select_kernel<<<1, 32, 0, st>>>(m.sdev, m.q, m.V, m.K, m.rule, m.tau, m.cpar, m.nmin, which, m.nsel, m.recv, m.rec, m.hn);
   }
-  dft_final_kernel<<<1, 32, 0, st>>>(m.rec, m.V, m.h1, m.h2, m.hc, m.ctr);
+  dft_final_kernel<<<1, 32, 0, st>>>(m.rec, m.V, m.h1, m.h2, m.hc, m.h3, m.ctr);
 }
 }  // namespace
 
 void df_sample_test(const uint16_t* plog, int L, int V, const int32_t* cand_tok, const float* cand_val, const uint16_t* g, const uint16_t* pred,
-                    const uint16_t* succ, const int32_t* anchors, int K, int n_trials, const SampDev& sp, unsigned long long* h1, unsigned long long* h2,
-                    unsigned long long* hc) {
+                    const uint16_t* succ, const int32_t* anchors, int K, int n_trials, const SampDev& sp, int rule, float tau, float cpar, unsigned long long* h1,
+                    unsigned long long* h2, unsigned long long* hc, unsigned long long* h3, unsigned long long* hn) {
   if (K < 1 || K > 7 || L < K + 2 || V > 4096) throw std::runtime_error("df_sample_test: bad shape");
+  if (rule < 0 || rule > 4) throw std::runtime_error("df_sample_test: bad rule");
   std::vector<void*> bufs;
   struct Free {
     std::vector<void*>& b;
@@ -266,6 +309,10 @@ void df_sample_test(const uint16_t* plog, int L, int V, const int32_t* cand_tok,
   base.V = V;
   base.K = K;
   base.L = L;
+  base.rule = rule;
+  base.nmin = rule == DF_RULE_FIXED ? K : 1;  // the fixed rule runs one variant (T = K + 1): the S3 gates unchanged
+  base.tau = tau;
+  base.cpar = cpar;
   base.plog = static_cast<const bf16*>(up(plog, (size_t)L * V * 2));
   base.cand_tok = static_cast<const int32_t*>(up(cand_tok, (size_t)L * DF_KSEL * 4));
   base.cand_val = static_cast<const float*>(up(cand_val, (size_t)L * DF_KSEL * 4));
@@ -279,14 +326,20 @@ void df_sample_test(const uint16_t* plog, int L, int V, const int32_t* cand_tok,
   base.h1 = reinterpret_cast<unsigned long long*>(take((size_t)V * 8));
   base.h2 = reinterpret_cast<unsigned long long*>(take((size_t)V * V * 8));
   base.hc = reinterpret_cast<unsigned long long*>(take(16 * 8));
+  base.h3 = reinterpret_cast<unsigned long long*>(take((size_t)V * 8));
+  base.hn = reinterpret_cast<unsigned long long*>(take(16 * 8));
   constexpr int LANES = 8;
   const int per = (n_trials + LANES - 1) / LANES;
   std::vector<DfTrial> lane(LANES, base);
   std::vector<cudaStream_t> st(LANES);
   std::vector<cudaGraphExec_t> ge(LANES);
+  const int nv = K - base.nmin + 1;
   for (int i = 0; i < LANES; ++i) {
     DfTrial& m = lane[i];
     m.sdev = static_cast<SpecDev*>(take(sizeof(SpecDev)));
+    m.wdev = static_cast<SpecDev*>(take(sizeof(SpecDev)));
+    m.recv = static_cast<int32_t*>(take((size_t)nv * 2 * 10 * 4));
+    m.nsel = static_cast<int32_t*>(take(2 * 4));
     m.vtok = static_cast<int32_t*>(take(16 * 4));
     m.am_tok = static_cast<int32_t*>(take(16 * 4));
     m.scr = static_cast<float*>(take((size_t)8 * V * 4));
@@ -322,6 +375,8 @@ void df_sample_test(const uint16_t* plog, int L, int V, const int32_t* cand_tok,
   cudaMemcpy(h1, base.h1, (size_t)V * 8, cudaMemcpyDeviceToHost);
   cudaMemcpy(h2, base.h2, (size_t)V * V * 8, cudaMemcpyDeviceToHost);
   cudaMemcpy(hc, base.hc, 16 * 8, cudaMemcpyDeviceToHost);
+  cudaMemcpy(h3, base.h3, (size_t)V * 8, cudaMemcpyDeviceToHost);
+  cudaMemcpy(hn, base.hn, 16 * 8, cudaMemcpyDeviceToHost);
 }
 
 }  // namespace q4m

@@ -156,6 +156,7 @@ inline bool spec_m1_on(const C& S) { return S.sampling && S.o.q_draft && S.o.sp.
 struct Engine::SlotX {
   ~SlotX() {  // review 3 (q10 H12)
     if (gexec) cudaGraphExecDestroy(gexec);
+    if (gexec_s) cudaGraphExecDestroy(gexec_s);
     for (auto& kv : graphs) cudaGraphExecDestroy(kv.second);
   }
   // FastCtx
@@ -163,6 +164,8 @@ struct Engine::SlotX {
   int ck_pos = -1;
   cudaGraphExec_t gexec = nullptr;
   bool g_pdl_key = false, g_fp8_key = false;
+  cudaGraphExec_t gexec_s = nullptr;  // SH2
+  bool gs_pdl_key = false, gs_fp8_key = false;
   // PfImpl (the prefill's compressed keys)
   std::map<int, DeviceBuffer> pf_ck;
   std::map<int, int> pf_ck_have;

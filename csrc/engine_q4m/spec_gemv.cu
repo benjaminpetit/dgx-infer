@@ -9,6 +9,7 @@
 
 #include "engine_q4m/fast_common.cuh"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/screen_head.hpp"  // SH2
 
 namespace q4m {
 namespace {
@@ -432,6 +433,7 @@ void warm_k() {
   warm_one<KK, 7>();
   warm_one<KK, 8>();
 }
+#include "engine_q4m/screen_head_k.inc"  // SH2: the screening lm_head kernels (they share rdot_bf16 / warp_sum with rgemv_kernel)
 }  // namespace
 
 int rgemv(const RGemvParams& p, cudaStream_t s) {
@@ -466,5 +468,7 @@ void rgemv_warm() {
   warm_k<4096>();
   warm_k<4097>();
 }
+
+#include "engine_q4m/screen_head_api.inc"  // SH2
 
 }  // namespace q4m

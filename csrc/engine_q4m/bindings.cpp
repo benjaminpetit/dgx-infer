@@ -748,6 +748,15 @@ NB_MODULE(_dgxi_q4m, m) {
       .def("df_info", [](PyEngine& p) { return p.e->df_info(); })
       .def("df_set_skip", [](PyEngine& p, int mask) { p.e->df_set_skip(mask); }, nb::arg("mask"))
       .def("df_set_dump", [](PyEngine& p, bool on) { p.e->df_set_dump(on); }, nb::arg("on"))
+      .def("df_force_t", [](PyEngine& p, int T) { p.e->df_force_t(T); }, nb::arg("T"))  // A2 warm-up / test seam: pin the adaptive verify width (0 = policy)
+      .def("df_adapt_kq", [](PyEngine& p, bool sampled) {  // A2: query width of a default-k request (0 = adaptive width off, drafter not loaded / not the default); A3: sampled = a temperature > 0 request
+        if (!p.e->df_loaded() || q4m::df_default_drafter() != 1) return 0;
+        q4m::Engine::SpecOpts o;
+        o.k = -1;
+        o.sample = sampled;
+        o.sp.temperature = sampled ? 1.f : 0.f;
+        return q4m::Engine::df_adapt_kq(o);
+      }, nb::arg("sampled") = false)
       .def("df_dump_take", [](PyEngine& p) {
         std::vector<q4m::Engine::DfRound> rs = p.e->df_dump_take();
         nb::list out;
@@ -758,7 +767,13 @@ NB_MODULE(_dgxi_q4m, m) {
           d["c"] = r.c;
           d["anchor"] = r.anchor;
           d["k"] = r.k;
+          d["kq"] = r.kq;
           d["taps"] = np16(r.taps, {r.taps.size() / 10240, (size_t)10240});
+          d["emit"] = make_np<int32_t>(r.emit.data(), {r.emit.size()});
+          d["pacc"] = make_np<float>(r.pacc.data(), {r.pacc.size()});
+          d["qmax"] = make_np<float>(r.qmax.data(), {r.qmax.size()});
+          d["qd"] = make_np<float>(r.qd.data(), {r.qd.size()});
+          d["qsum"] = make_np<float>(r.qsum.data(), {r.qsum.size()});
           d["draft"] = make_np<int32_t>(r.draft.data(), {r.draft.size()});
           d["cand_tok"] = make_np<int32_t>(r.cand_tok.data(), {(size_t)r.k, (size_t)16});
           d["cand_val"] = make_np<float>(r.cand_val.data(), {(size_t)r.k, (size_t)16});
@@ -824,6 +839,41 @@ NB_MODULE(_dgxi_q4m, m) {
         return make_np<int32_t>(c.data(), {c.size()});
       })
       .def("set_vocab_valid", [](PyEngine& p, int v) { p.e->set_vocab_valid(v); })
+      // ---- SH2: certified screening lm_head (on by default; DGXI_SCREEN_HEAD=0 disables it)
+      .def("screen_ready", [](PyEngine& p) { return p.e->screen_ready(); })
+      .def("screen_bench", [](PyEngine& p, U16 h, int reps) {
+        std::map<std::string, double> r;
+        {
+          nb::gil_scoped_release rel;
+          r = p.e->screen_bench(h.data(), (int)h.shape(0), reps);
+        }
+        return r;
+      }, nb::arg("h"), nb::arg("reps") = 200)
+      .def("screen_stats", [](PyEngine& p, bool reset) { return p.e->screen_stats(reset); }, nb::arg("reset") = false)
+      .def("screen_probe", [](PyEngine& p, U16 h, bool sampled, I32 counts, I32 pbits, I32 vtok, float temperature, int top_k, float top_p, float min_p,
+                              float rep, float pres, float freq) {
+        const int R = (int)h.shape(0), V = q4m::VOCAB;
+        if ((int)h.shape(1) != 2048 || (int)vtok.size() != R) throw std::runtime_error("screen_probe: h [R][2048], vtok [R]");
+        if (sampled && ((int)counts.size() != V || (int)pbits.size() != V / 32 + 2)) throw std::runtime_error("screen_probe: counts [V], pbits [V / 32 + 2]");
+        q4m::Engine::SamplingParams sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, 0);
+        std::vector<uint16_t> lf, ls;
+        std::vector<int32_t> tf, ts, nc;
+        int fb = 0;
+        {
+          nb::gil_scoped_release rel;
+          p.e->screen_probe(h.data(), R, sampled, sp, counts.data(), reinterpret_cast<const uint32_t*>(pbits.data()), vtok.data(), lf, ls, tf, ts, fb, nc);
+        }
+        nb::dict d;
+        d["logits_full"] = make_np<uint16_t>(lf.data(), {(size_t)R, (size_t)V});
+        d["logits_scr"] = make_np<uint16_t>(ls.data(), {(size_t)R, (size_t)V});
+        d["tok_full"] = make_np<int32_t>(tf.data(), {(size_t)R});
+        d["tok_scr"] = make_np<int32_t>(ts.data(), {(size_t)R});
+        d["fallback"] = fb;
+        d["ncand"] = make_np<int32_t>(nc.data(), {(size_t)R});
+        return d;
+      }, nb::arg("h"), nb::arg("sampled") = false, nb::arg("counts"), nb::arg("pbits"), nb::arg("vtok"),nb::arg("temperature") = 1.f,
+         nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f,
+         nb::arg("frequency_penalty") = 0.f)
       .def("set_attn_lanes", [](PyEngine& p, bool on) { p.e->set_attn_lanes(on); })
       .def("set_draft_order", [](PyEngine& p, const std::string& path) {
         p.e->set_draft_order(path.empty() ? std::vector<int32_t>() : read_draft_order(path));
@@ -1092,6 +1142,15 @@ NB_MODULE(_dgxi_q4m, m) {
         return d;
       });
   nb::class_<ServeEngine>(m, "ServeEngine")
+      .def("df_adapt_kq", [](ServeEngine& w, bool sampled) {  // A2 warm-up: query width of a default-k request (0 = adaptive off / DFlash not the default drafter); A3: sampled = a temperature > 0 request
+        if (!w.e->df_loaded() || q4m::df_default_drafter() != 1) return 0;
+        q4m::Engine::SpecOpts o;
+        o.k = -1;
+        o.sample = sampled;
+        o.sp.temperature = sampled ? 1.f : 0.f;
+        return q4m::Engine::df_adapt_kq(o);
+      }, nb::arg("sampled") = false)
+      .def("df_force_t", [](ServeEngine& w, int T) { w.e->df_force_t(T); }, nb::arg("T"))
       .def_static("load", &serve_load, nb::arg("model_dir"), nb::arg("opts") = nb::dict(), nb::rv_policy::take_ownership)
       .def("start", [](ServeEngine& w, I32 t, int max_new, std::vector<int32_t> stop, bool spec, int spec_k, std::optional<bool> graph, float temperature,
                        int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, bool use_cache, std::vector<int> snap_at,
@@ -1329,7 +1388,7 @@ NB_MODULE(_dgxi_q4m, m) {
   m.def("dflash_default", []() { return q4m::df_default_drafter() == 1; });
   // S3: the production DFlash sampled walk + sample_rows + accept kernels on synthetic rows (gate 1; no engine needed)
   m.def("df_sample_test", [](U16 plog, I32 cand_tok, F32 cand_val, U16 g, U16 pred, U16 succ, I32 anchors, int K, int n_trials, float temperature, int top_k,
-                             float top_p, float min_p, uint64_t seed) {
+                             float top_p, float min_p, uint64_t seed, int rule, float tau, float cpar) {
     if (plog.ndim() != 2 || cand_tok.ndim() != 2 || cand_val.ndim() != 2 || g.ndim() != 2 || pred.ndim() != 2 || succ.ndim() != 2 || anchors.size() != 2)
       throw std::runtime_error("df_sample_test: p logits [L][V], cand_tok / cand_val [L][16], g [L][256], pred / succ [V][256], anchors [2]");
     const int L = (int)plog.shape(0), V = (int)plog.shape(1);
@@ -1347,20 +1406,24 @@ NB_MODULE(_dgxi_q4m, m) {
     sd.v_valid = V;
     sd.flags = 0;
     sd.seed = seed;
-    std::vector<uint64_t> h1(V, 0), h2((size_t)V * V, 0), hc(16, 0);
+    std::vector<uint64_t> h1(V, 0), h2((size_t)V * V, 0), hc(16, 0), h3(V, 0), hn(16, 0);
     {
       nb::gil_scoped_release rel;
-      q4m::df_sample_test(plog.data(), L, V, cand_tok.data(), cand_val.data(), g.data(), pred.data(), succ.data(), anchors.data(), K, n_trials, sd,
+      q4m::df_sample_test(plog.data(), L, V, cand_tok.data(), cand_val.data(), g.data(), pred.data(), succ.data(), anchors.data(), K, n_trials, sd, rule, tau, cpar,
                           reinterpret_cast<unsigned long long*>(h1.data()), reinterpret_cast<unsigned long long*>(h2.data()),
-                          reinterpret_cast<unsigned long long*>(hc.data()));
+                          reinterpret_cast<unsigned long long*>(hc.data()), reinterpret_cast<unsigned long long*>(h3.data()),
+                          reinterpret_cast<unsigned long long*>(hn.data()));
     }
     nb::dict r;
     r["h1"] = make_np<uint64_t>(h1.data(), {(size_t)V});
     r["h2"] = make_np<uint64_t>(h2.data(), {(size_t)V, (size_t)V});
     r["hc"] = make_np<uint64_t>(hc.data(), {(size_t)(K + 1)});
+    r["h3"] = make_np<uint64_t>(h3.data(), {(size_t)V});
+    r["hn"] = make_np<uint64_t>(hn.data(), {(size_t)(K + 1)});
     return r;
   }, nb::arg("p_logits"), nb::arg("cand_tok"), nb::arg("cand_val"), nb::arg("g"), nb::arg("pred"), nb::arg("succ"), nb::arg("anchors"), nb::arg("K"),
-     nb::arg("n_trials"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("seed") = (uint64_t)1);
+     nb::arg("n_trials"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("seed") = (uint64_t)1,
+     nb::arg("rule") = 0, nb::arg("tau") = 0.3f, nb::arg("cpar") = 0.2f);  // A3: width rule of the seam (DfRule), its tau and the constant of the negative controls
   m.def("config", &config_dict, nb::arg("model_dir"));
   m.def("check_load", &check_load, nb::arg("model_dir"), nb::arg("layers") = std::vector<int>{}, nb::arg("ple") = true,
         nb::arg("lm_head") = true, nb::arg("mtp") = true, nb::arg("experts") = true, nb::arg("verify") = true);

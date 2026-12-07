@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "engine_q4m/engine.hpp"
+#include "engine_q4m/screen_head.hpp"  // SH2
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/spec.hpp"
@@ -400,7 +401,7 @@ void Engine::spec_launch_verify_b(int) {
   g.am_val = S.am_val;
   g.am_idx = S.am_idx;
   g.am_stride = AMS;
-  const int nblk = rgemv(g, s);
+  const int nblk = scr_cur_ ? scr_verify_b(g, s) : rgemv(g, s);  // SH2: screened lm_head (every slot of the plan is eligible; key bit 15)
   argmax_rows(S.am_val, S.am_idx, nblk, AMS, N, S.am_tok, s);
   for (int i = 0; i < P.n; ++i) {
     const int sl = P.slot[i], r0 = P.row0[i], T = P.T[i];
@@ -570,6 +571,7 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   BPlan P;
   P.n = n;
   int mask = 0, smask = 0, m1mask = 0;
+  bool scr_all = scr_ready_;  // SH2: the screened lm_head runs only if every slot of the plan is eligible
   for (int k = 0; k < n; ++k) {
     const int sl = slots[order[k]];
     if (sl < 0 || sl >= n_slots_ || (mask >> sl & 1)) throw std::runtime_error("spec_cycle_batch: bad or repeated slot");
@@ -593,13 +595,15 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
     mask |= 1 << sl;
     if (x.sampling) smask |= 1 << sl;
     if (P.m1[k]) m1mask |= 1 << sl;
+    scr_all = scr_all && scr_ok(x.o, x.sampling);  // SH2
   }
   P.rows = 2 * n;
   bplan_ = P;
   // Q9b: every sequence below 64K rows: the graph without the long-select kernels (no-ops for such rows)
   bool shortp = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB;
   for (int k = 0; k < n; ++k) shortp = shortp && slots_[P.slot[k]].x->last.pos + 24 < 65536;
-  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10);
+  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0);  // SH2: bit 15 = screened lm_head
+  ScrScope scr_scope_(scr_cur_, scr_all);  // SH2: the (lazy) capture below launches the screened variant; spec_launch_verify_b reads scr_cur_
   SelLongGuard sel_guard(!shortp);
   if (bg_pdl_ != f.pdl || bg_fp8_ != kv_fp8_ || bg_nd_ != P.nd) {
     for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);
@@ -744,7 +748,9 @@ void Engine::batch_warm(int nd) {
       P.n = k;
       P.rows = 2 * k;
       bplan_ = P;
-      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10);
+      for (int sv = scr_ready_ ? 1 : 0; sv >= 0; --sv) {  // SH2: the screened variant and the full-head variant (a plan with an ineligible slot) are both warmed
+      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10) | (sv ? 1 << 15 : 0);
+      ScrScope scr_scope_(scr_cur_, sv != 0);
       if (bgraphs_.count(key)) continue;
       cudaGraph_t g;
       CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
@@ -760,13 +766,14 @@ void Engine::batch_warm(int nd) {
       cudaGraphDestroy(g);
       bgraphs_.emplace(key, e);
       bstats_.captured += 1;
+      }
     }
   }
   bstats_.warm_ms = ms_since(t0);
 }
 
 std::map<std::string, double> Engine::batch_stats() {
-  std::map<std::string, double> r;
+  std::map<std::string, double> r = screen_stats(false);  // SH2: scr_* counters (empty unless the screening head is ready)
   r["cycles"] = (double)bstats_.cycles;
   r["rows"] = (double)bstats_.rows;
   r["ms"] = bstats_.ms;

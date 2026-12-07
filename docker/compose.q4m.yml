@@ -37,16 +37,19 @@ services:
     ports: ["${DGXI_BIND:-0.0.0.0}:${DGXI_PORT:-8000}:8000"]
     ipc: host
     ulimits: {memlock: -1}
-    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro"]
-    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}"]
+    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro", "${DGXI_DFLASH_DIR:-${HOME}/models/qwen4-dflash2}:/dflash:ro"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-1}"]
     # LX: --max-seq up to 1,048,576 is allowed by the launcher (docs/qwen4_results.md "LX"; 524288 is what is served). server.launch_q4m raises the shared --max-seq cap (262144) for this model. arena_mib 1024
     # (the drafter's Q2 reference row needs far less than the default 6 GiB at 1M), bf16 KV. The prefix-cache budget is automatic: MemAvailable after warm-up
     # minus 16 GiB above 131072 (server/engine_q4m.py); add "--cache-gib", "N" to fix it.
+    # Drafter (combined bench, docs/combined_bench.md): DFlash2 for temperature-0 requests incl. cached follow-ups (bitwise the same output as MTP, faster);
+    # sampled requests too (DGXI_DF_SAMPLED=1, docs/combined_bench_sampled.md: code +14%, 4K/32K +27-32%, agent turns at parity; set 0 for MTP). "--drafter", "mtp" restores the old default.
     entrypoint: ["python3", "-m", "server.launch_q4m"]
     command: ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests",
               "--max-seq", "524288", "--kv-fmt", "bf16", "--max-body-mib", "64", "--opts", "{\"arena_mib\":1024}",
               "--ngram-table", "disk", "--ngram-sidecar", "/ngram/ple_q4m.sidecar",
-              "--image-max-pixels", "2457600"]
+              "--image-max-pixels", "2457600",
+              "--drafter", "dflash", "--dflash-dir", "/dflash"]
     deploy: {resources: {reservations: {devices: [{driver: nvidia, count: all, capabilities: [gpu]}]}}}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]

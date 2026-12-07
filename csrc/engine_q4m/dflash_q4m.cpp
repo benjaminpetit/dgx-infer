@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -17,9 +18,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include "engine_q4m/dflash_policy.hpp"  // A2
 #include "engine_q4m/dflash_q4m.hpp"
 #include "engine_q4m/dflash_sample.hpp"  // S3
 #include "engine_q4m/engine.hpp"
+#include "engine_q4m/screen_head.hpp"  // SH2
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/pf_q4m_ops.hpp"  // S4: pg_gemm (the context step over prompt rows)
@@ -122,6 +125,10 @@ struct Engine::DfCtx {
   bf16* gsel;
   float* scores;
   int32_t* widx;
+  ~DfCtx() {
+    if (hsc) cudaFreeHost(hsc);
+  }
+  float* hsc = nullptr;  // A2: pinned host copy of the walk scores [8][16] (read by the width policy after the cycle's sync)
   int32_t* dpos;
   bool dump = false;
   bool rope_bf16 = false;
@@ -251,6 +258,7 @@ void Engine::df_load(const std::string& dir) {
   D.gsel = D.take<bf16>(R * DF_RANK);
   D.scores = D.take<float>(8 * DF_KSEL);
   D.widx = D.take<int32_t>(8);
+  CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&D.hsc), 8 * DF_KSEL * sizeof(float), cudaHostAllocPortable));  // A2 (a few hundred bytes, lives as long as the process)
   D.dpos = D.take<int32_t>(4);
   df_attn_setup();
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -403,6 +411,53 @@ void Engine::df_ctx_ring(int pos_first, int M) {
     p += m;
     left -= m;
   }
+}
+
+// ---- A2: adaptive verify width (greedy requests with spec_k <= 0). Config read once from the environment.
+namespace {
+struct DfAdaptCfg {
+  int mode = 2;     // DGXI_DF_ADAPT: 0 = off (fixed k = 3, as before), 1 = P0 (kq 3, verify width <= 4), 2 = P1 (kq = DGXI_DF_KMAX)
+  int kmax = 5;     // DGXI_DF_KMAX, 2..7
+  float tau = 0.3f; // DGXI_DF_TAU
+  // A3: sampled requests (temperature > 0): DGXI_DF_ADAPT_SAMPLED (1 = adaptive width with the max-q feature, 0 = fixed k = 3) and DGXI_DF_TAU_SAMPLED (static; C2).
+  int samp = 1;
+  float tau_s = 0.3f;  // defaults to DGXI_DF_TAU
+  DfAdaptCfg() {
+    if (const char* e = std::getenv("DGXI_DF_ADAPT_SAMPLED")) samp = std::atoi(e) != 0;
+    if (const char* e = std::getenv("DGXI_DF_ADAPT")) mode = std::max(0, std::min(2, std::atoi(e)));
+    if (const char* e = std::getenv("DGXI_DF_KMAX")) kmax = std::max(2, std::min(7, std::atoi(e)));
+    if (const char* e = std::getenv("DGXI_DF_TAU")) {
+      char* end = nullptr;
+      const double v = std::strtod(e, &end);
+      if (end == e || *end != 0 || !(v > 0.0 && v < 1.0))
+        std::fprintf(stderr, "dgxi: DGXI_DF_TAU=%s is not in (0, 1): tau <= 0 verifies every row, tau >= 1 only the first (used as given)\n", e);
+      tau = (float)v;
+      if (end == e) tau = 0.3f;
+    }
+    tau_s = tau;
+    if (const char* e = std::getenv("DGXI_DF_TAU_SAMPLED")) {
+      char* end = nullptr;
+      const double v = std::strtod(e, &end);
+      if (end == e || *end != 0 || !(v > 0.0 && v < 1.0))
+        std::fprintf(stderr, "dgxi: DGXI_DF_TAU_SAMPLED=%s is not in (0, 1): tau <= 0 verifies every row, tau >= 1 only the first (used as given)\n", e);
+      if (end != e) tau_s = (float)v;
+    }
+  }
+};
+const DfAdaptCfg& df_adapt_cfg() {
+  static const DfAdaptCfg c;
+  return c;
+}
+float df_adapt_tau(const Engine::SpecOpts& o) {
+  if (o.tau > 0) return o.tau;
+  return o.sample && o.sp.temperature > 0.f ? df_adapt_cfg().tau_s : df_adapt_cfg().tau;
+}
+}  // namespace
+int Engine::df_adapt_kq(const SpecOpts& o) {
+  const DfAdaptCfg& c = df_adapt_cfg();
+  if (c.mode == 0 || o.k > 0) return 0;                  // explicit k: fixed width, as before
+  if (o.sample && o.sp.temperature > 0.f && !c.samp) return 0;  // A3: sampled requests keep the fixed k only when DGXI_DF_ADAPT_SAMPLED=0
+  return c.mode == 1 ? 3 : c.kmax;
 }
 
 // Query pass: rows k + 1 at positions dev->pos ..; row 0 = the pending token dev->tok, rows 1..k = <|MASK|>. Writes dev->draft[0..k), n_prod = k.
@@ -564,7 +619,8 @@ void Engine::df_query(int k) {
 
 // The verify graph of a DFlash cycle: spec_launch_verify with (a) the five tap rows of layers 20 / 24 / 28 / 32 / 36, written by the layer's own attention-side
 // HC rhc_up_mix through RHcArgs.bi2 (set via tap_bi_; bitwise B.bi of the layer, before the MLP-side HC reuses B.bi), (b) the context step after the layers (dev->pos is still the position of row 0), (c) the drafter after the commit.
-void Engine::df_launch_verify(int T) {
+void Engine::df_launch_verify(int arg) {
+  const int T = arg & 15, kq = arg >> 4;  // A2: verify width T and query width kq (kq = T - 1 when the width is fixed)
   FastCtx& f = *fast_;
   SpecCtx& S = *spec_;
   DfCtx& D = *df_;
@@ -616,7 +672,7 @@ void Engine::df_launch_verify(int T) {
   g.am_val = S.am_val;
   g.am_idx = S.am_idx;
   g.am_stride = AMS;
-  const int nblk = rgemv(g, s);
+  const int nblk = scr_cur_ ? scr_verify(g, s, T) : rgemv(g, s);  // SH2: screened lm_head
   if (S.sampling) {  // S3: exact rejection sampling against the walk's q (the kernels of MTP with M1: sample_rows with q, spec_accept_samp)
     SampArgs sa{};
     sa.logits = S.logits;
@@ -669,7 +725,30 @@ void Engine::df_launch_verify(int T) {
   ca.ple_hist = ple_hist_.as<bf16>();
   ca.ple_normed = B.gvn;
   spec_commit(ca, s);
-  df_query(T - 1);
+  df_query(kq);
+}
+
+// A1 debug dump (env-gated by df_set_dump, never on a production path): the q rows of the drafts just walked (S.qtok holds them after the cycle's sync) and the verifier's pacc.
+static void df_dump_extra(Engine::DfRound& r, bool sampling, const float* sout, const float* qtok, const int32_t* draft, int k, bool with_pacc, int T) {
+  if (!sampling) return;
+  if (with_pacc) {
+    float pa[64];
+    CUDA_CHECK(cudaMemcpy(pa, sout, sizeof pa, cudaMemcpyDeviceToHost));
+    r.pacc.assign(pa, pa + std::max(0, T - 1));
+  }
+  std::vector<float> row(VOCAB);
+  for (int s = 0; s < k; ++s) {
+    CUDA_CHECK(cudaMemcpy(row.data(), qtok + (size_t)s * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    float mx = 0.f;
+    double sum = 0.0;
+    for (int v = 0; v < VOCAB; ++v) {
+      mx = std::max(mx, row[v]);
+      sum += row[v];
+    }
+    r.qmax.push_back(mx);
+    r.qd.push_back(draft[s] >= 0 && draft[s] < VOCAB ? row[draft[s]] : 0.f);
+    r.qsum.push_back((float)sum);
+  }
 }
 
 std::vector<int32_t> Engine::df_cycle() {
@@ -681,7 +760,8 @@ std::vector<int32_t> Engine::df_cycle() {
   const SpecOpts& o = S.o;
   const auto t0 = clk::now();
   if (S.last.pos + 10 > live_cap()) throw std::runtime_error("spec_cycle: no room left in the sequence");
-  const int k = S.df_k, T = k + 1;
+  const int k = S.df_k;  // drafts per query block = the query width kq (A2: kq >= T - 1)
+  const bool adapt = df_adapt_kq(o) > 0;
   const float tau = 0.f;
   std::memcpy(S.pcfg, &tau, 4);
   CUDA_CHECK(cudaMemcpyAsync(&S.dev->conf_tau, S.pcfg, 4, cudaMemcpyHostToDevice, f.s));
@@ -694,10 +774,15 @@ std::vector<int32_t> Engine::df_cycle() {
     CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
     CUDA_CHECK(cudaStreamSynchronize(f.s));
     S.last = *S.host;
+    // A3 (C1): the width must come from the block that is verified, never from the discarded one (its drafts share the Philox positions of the re-drawn block)
+    if (adapt) S.T_next = 1 + df_policy_n_conf(S.last.conf, k, df_adapt_tau(o));
   }
+  const int forced = df_force_T_.load(std::memory_order_relaxed);
+  const int T = adapt ? std::max(2, std::min(forced > 0 ? forced : S.T_next, k + 1)) : k + 1;  // A2: the width chosen from the scores of the last block
   const SpecDev before = S.last;
   try {
-    spec_run_graph(4096 + T + vb + (S.sampling ? 2048 : 0) + D.skip * 65536, o.graph, &Engine::df_launch_verify, T);
+    ScrScope scr_scope_(scr_cur_, scr_ok(S.o, S.sampling));  // SH2
+    spec_run_graph(4096 + T + (k != T - 1 ? 16 * k : 0) + vb + (S.sampling ? 2048 : 0) + D.skip * 65536, o.graph, &Engine::df_launch_verify, T | (k << 4));  // A2: key (T, kq)
   } catch (...) {
     ple_release_late();
     throw;
@@ -708,6 +793,7 @@ std::vector<int32_t> Engine::df_cycle() {
     ple_early_issue(S.dev, 0, f.s);
   }
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
+  if (adapt && !S.sampling) CUDA_CHECK(cudaMemcpyAsync(D.hsc, D.scores, (size_t)k * DF_KSEL * sizeof(float), cudaMemcpyDeviceToHost, f.s));  // A2: same sync, no new one (A3: sampled requests read conf[] of the SpecDev copy above)
   if (ple_) {
     ple_->enqueue_readback(f.s);
     ple_early_poll(k);
@@ -730,7 +816,8 @@ std::vector<int32_t> Engine::df_cycle() {
   S.n_rows += T;
   S.ms_cycles += ms_since(t0);
   S.K_next = k;
-  S.T_next = T;
+  // A2: the next cycle's width from the next block's scores. A3 (sampled): from the walk's max q of each row (d.conf, drawn BEFORE d_s, C1) in the same host copy; static tau (C2)
+  S.T_next = adapt ? 1 + (S.sampling ? df_policy_n_conf(d.conf, k, df_adapt_tau(o)) : df_policy_n(D.hsc, k, df_adapt_tau(o))) : T;
   if (D.dump) {
     DfRound r;
     r.pos0 = before.pos;
@@ -738,13 +825,17 @@ std::vector<int32_t> Engine::df_cycle() {
     r.c = d.c;
     r.anchor = before.tok;
     r.k = k;
-    r.taps.resize((size_t)T * DF_KTAP);
-    for (int j = 0; j < DF_TAPS; ++j) {
+    r.kq = k;
+    r.emit = out;
+    static const bool notaps = std::getenv("DGXI_DF_DUMP_NOTAPS") != nullptr;
+    if (!notaps) r.taps.resize((size_t)T * DF_KTAP);
+    for (int j = 0; j < DF_TAPS && !notaps; ++j) {
       std::vector<uint16_t> tmp((size_t)T * DF_H);
       CUDA_CHECK(cudaMemcpy(tmp.data(), D.tapdec[j], tmp.size() * 2, cudaMemcpyDeviceToHost));
       for (int t = 0; t < T; ++t) std::memcpy(&r.taps[(size_t)t * DF_KTAP + j * DF_H], &tmp[(size_t)t * DF_H], DF_H * 2);
     }
     r.draft.assign(d.draft, d.draft + k);
+    df_dump_extra(r, S.sampling, S.sout, S.qtok, d.draft, k, true, T);
     r.cand_tok.resize((size_t)k * DF_KSEL);
     r.cand_val.resize((size_t)k * DF_KSEL);
     r.scores.resize((size_t)k * DF_KSEL);
@@ -770,6 +861,7 @@ void Engine::df_first_draft() {
   if (ring_hash_on) df_ring_hash_ = df_window_hash(T);  // S4 test seam: digest of the ring rows of positions [T - 2048, T)
   df_query(S.df_k);
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
+  if (df_adapt_kq(S.o) > 0 && !S.sampling) CUDA_CHECK(cudaMemcpyAsync(df_->hsc, df_->scores, (size_t)S.df_k * DF_KSEL * sizeof(float), cudaMemcpyDeviceToHost, f.s));  // A2 (A3: sampled reads conf[])
   CUDA_CHECK(cudaStreamSynchronize(f.s));
   const int tok_anchor = S.last.tok;
   S.last = *S.host;
@@ -780,10 +872,13 @@ void Engine::df_first_draft() {
     r.c = M;
     r.anchor = tok_anchor;
     r.k = S.df_k;
-    r.taps.resize((size_t)M * DF_KTAP);
-    for (int i = 0; i < M; ++i)
+    r.kq = S.df_k;
+    static const bool notaps = std::getenv("DGXI_DF_DUMP_NOTAPS") != nullptr;
+    if (!notaps) r.taps.resize((size_t)M * DF_KTAP);
+    for (int i = 0; i < M && !notaps; ++i)
       CUDA_CHECK(cudaMemcpy(&r.taps[(size_t)i * DF_KTAP], df_->ptap + (size_t)((T - M + i) % DF_CTXMAX) * DF_KTAP, DF_KTAP * 2, cudaMemcpyDeviceToHost));
     r.draft.assign(S.host->draft, S.host->draft + r.k);
+    df_dump_extra(r, S.sampling, S.sout, S.qtok, S.host->draft, r.k, false, 0);
     r.cand_tok.resize((size_t)r.k * DF_KSEL);
     r.cand_val.resize((size_t)r.k * DF_KSEL);
     r.scores.resize((size_t)r.k * DF_KSEL);
@@ -793,7 +888,7 @@ void Engine::df_first_draft() {
     df_->rounds.push_back(std::move(r));
   }
   S.K_next = S.df_k;
-  S.T_next = 1 + S.df_k;
+  S.T_next = df_adapt_kq(S.o) > 0 ? 1 + (S.sampling ? df_policy_n_conf(S.last.conf, S.df_k, df_adapt_tau(S.o)) : df_policy_n(df_->hsc, S.df_k, df_adapt_tau(S.o))) : 1 + S.df_k;  // A2 / A3
 }
 
 // ---- S4: the drafter ring in prefix-cache snapshots. The draft K / V row of a position depends only on that position's tap row, so the ring at a prefill chunk

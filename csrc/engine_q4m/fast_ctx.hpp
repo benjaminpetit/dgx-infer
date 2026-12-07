@@ -17,11 +17,14 @@ struct Engine::FastCtx {
   // review 3 (q10 H12): the graph and the stream are released with the context (the buffers are DeviceBuffers); the caller has synchronised the device
   ~FastCtx() {
     if (gexec) cudaGraphExecDestroy(gexec);
+    if (gexec_s) cudaGraphExecDestroy(gexec_s);
     if (s) cudaStreamDestroy(s);
   }
   cudaStream_t s = nullptr;
   cudaGraphExec_t gexec = nullptr;
   bool g_pdl_key = false, g_fp8_key = false;
+  cudaGraphExec_t gexec_s = nullptr;  // SH2: the T = 1 step graph with the screened lm_head (own key)
+  bool gs_pdl_key = false, gs_fp8_key = false;
   bool pdl = false;
   int ck_pos = -1;  // position the compressed-key caches are valid for
   DeviceBuffer pool;

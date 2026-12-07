@@ -17,6 +17,8 @@ namespace q4m {
 
 struct FastCtl;  // fast.hpp (Q5 declarations below only name pointers to it)
 struct SpecDev;  // spec.hpp
+struct RGemvParams;  // spec.hpp
+struct ScrGroup;     // screen_head.hpp (SH2)
 bool q_draft_default();  // spec.hpp (M1: sampled drafts for requests with temperature > 0; DGXI_SPEC_Q=0 turns it off)
 int df_default_drafter();  // dflash_q4m.cpp (S2: 1 = DFlash2 block drafter by default; env DGXI_SPEC_DRAFTER=dflash or set_dflash_default(true); default 0 = MTP)
 class PleStage;  // ple_q4m_stage.hpp (PLE n-gram offload)
@@ -414,6 +416,20 @@ class Engine {
   Slot& slot_ref(int i);  // the parked state of slot i (i must not be bound)
   std::map<int, AttnCache>& slot_kv(int i) { return i == cur_ ? kv_ : slots_.at(i).kv; }
   void spec_launch_verify_b(int key);
+  // ---- SH2 (screen_head_q4m.cpp)
+  struct ScrHead;
+  std::shared_ptr<ScrHead> scr_;
+  bool scr_ready_ = false;
+  bool scr_cur_ = false;  // the lm_head launch being made now is the screened one (set by ScrScope around a cycle / step; part of the graph key)
+  void screen_build();
+  void screen_report();
+  bool fast_head_dump();                // decode_fast.cpp: DGXI_HEAD_DUMP is set (the screened step is not used)
+  cudaGraphExec_t fast_graph_exec();  // decode_fast.cpp: the T = 1 step graph for the current scr_cur_
+  bool scr_ok(const SpecOpts& o, bool sampling) const;
+  int scr_lm_head(const RGemvParams& g, cudaStream_t s, const ScrGroup* grp, int ng, unsigned fillmask);
+  int scr_verify(const RGemvParams& g, cudaStream_t s, int T);
+  int scr_verify_b(const RGemvParams& g, cudaStream_t s);
+  int scr_step_t1(cudaStream_t s);
   void ple_stage_batch();  // PLE offload: the rows of the batch plan (spec_batch.cpp)
   void pf_abort();         // drops the staged PLE chunks and the resumable prefill state of the bound slot (failed / cancelled prefill)
   void spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const FastCtl* ctl, bool mtp);
@@ -509,6 +525,13 @@ class Engine {
   // cycle of a mask then does not pay the capture. Parks the bound slot.
   void batch_warm(int nd);
   std::map<std::string, double> batch_stats();  // cycles, rows, ms of the batched cycles (host wall), graphs captured
+  // ---- SH2: certified screening lm_head (screen_head_q4m.cpp, docs/qwen4_screen_head_plan.md). the INT8 screening copy is built at load unless DGXI_SCREEN_HEAD=0.
+  std::map<std::string, double> screen_stats(bool reset);  // scr_* counters (launches, fallbacks, candidates, bound violations in check mode)
+  bool screen_ready() const { return scr_ready_; }
+  std::map<std::string, double> screen_bench(const uint16_t* h, int R, int reps);  // timing seam
+  void screen_probe(const uint16_t* h, int R, bool sampled, const SamplingParams& sp, const int32_t* counts, const uint32_t* pbits, const int32_t* vtok,
+                    std::vector<uint16_t>& lfull, std::vector<uint16_t>& lscr, std::vector<int32_t>& tfull, std::vector<int32_t>& tscr, int& fb,
+                    std::vector<int32_t>& ncand);  // test seam
   // D2D copy of n 64-row pages of the KV caches (main layers and drafter) from slot `src` to slot `dst` (either may be the bound one)
   void pages_copy(int src, int dst, int p0, int n);
   // review 2 (H2): the decoding sequence of slot src (speculation active, between cycles) continues in the free slot dst (larger capacity): KV rows, GDN state
@@ -568,12 +591,21 @@ class Engine {
   DfSeamOut df_test_draft(const uint16_t* taps, int n, int pos0, int anchor, int k, bool reset_ring, int nd);
   struct DfRound {  // dump of one DFlash cycle (df_set_dump)
     int pos0 = 0, T = 0, c = 0, anchor = 0, k = 0;
-    std::vector<uint16_t> taps;  // [T][10240] tap rows of the verify rows
+    int kq = 0;  // A1: query width of the block whose drafts / scores / cand_* are recorded below (= k today; kept separate for the adaptive width)
+    std::vector<uint16_t> taps;  // [T][10240] tap rows of the verify rows (empty with env DGXI_DF_DUMP_NOTAPS=1)
     std::vector<int32_t> draft, cand_tok;
     std::vector<float> cand_val, scores;
+    // A1 (debug dump only): emit = the tokens this cycle committed (c of them); pacc[T - 1] = min(1, p/q) of each draft of THIS cycle's verify (sampled mode only);
+    // qmax / qd / qsum [kq] = max q, q(draft) and sum q of each draft row of the block recorded here (= the NEXT cycle's drafts; sampled mode only, else empty)
+    std::vector<int32_t> emit;
+    std::vector<float> pacc, qmax, qd, qsum;
   };
   void df_set_skip(int mask);  // timing seam: skips stages of the drafter (output of the drafter is then meaningless, never exactness)
   void df_set_dump(bool on);
+  // A2 (adaptive verify width, greedy DFlash requests with spec_k <= 0): env DGXI_DF_ADAPT (0 off = fixed k, 1 = P0 drop only kq 3, 2 = P1 default), DGXI_DF_KMAX (5), DGXI_DF_TAU (0.3).
+  // df_adapt_kq: the query width kq of a request with these options (0 = not adaptive). df_force_t: warm-up / test seam, pins the verify width T of adaptive cycles (0 = policy).
+  static int df_adapt_kq(const SpecOpts& o);
+  void df_force_t(int T) { df_force_T_.store(T, std::memory_order_relaxed); }
   std::vector<DfRound> df_dump_take();
   std::map<std::string, double> df_info();
   // S4 (prefix cache + DFlash): bytes of the drafter ring a snapshot of the bound slot carries now (0: the bound sequence does not use DFlash); the ring of the bound
@@ -602,6 +634,7 @@ class Engine {
   void df_ring_restore(const DeviceBuffer& b);
   uint64_t df_window_hash(int T);
   uint64_t df_ring_hash_ = 0;
+  std::atomic<int> df_force_T_{0};  // A2 seam (written by Python, read by the Runner thread)
   void df_prefill_tap(int L, const bf16* bi, int T, int pos0);
 };
 

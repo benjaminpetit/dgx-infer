@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -14,6 +15,7 @@
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/pf_q4m_ops.hpp"  // LX: pf_dec_ws_bytes
+#include "engine_q4m/screen_head.hpp"  // SH2
 #include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload
 
 namespace q4m {
@@ -399,6 +401,38 @@ void Engine::fast_launch_layer(int L, bf16* Xin, bf16* Xout) {
   ftap(P + "post_state", Xout, "bf16", {1, H4});
 }
 
+// SH2: the T = 1 step graph (screened lm_head when scr_cur_, else today's), captured on first use / after a key change. Not executed while capturing.
+bool Engine::fast_head_dump() {
+  static const bool d = std::getenv("DGXI_HEAD_DUMP") != nullptr;
+  return d;
+}
+cudaGraphExec_t Engine::fast_graph_exec() {
+  FastCtx& f = *fast_;
+  cudaGraphExec_t& ge = scr_cur_ ? f.gexec_s : f.gexec;
+  bool& kp = scr_cur_ ? f.gs_pdl_key : f.g_pdl_key;
+  bool& kf = scr_cur_ ? f.gs_fp8_key : f.g_fp8_key;
+  if (!ge || kp != f.pdl || kf != kv_fp8_) {
+    CUDA_CHECK(cudaStreamSynchronize(f.s));
+    if (ge) cudaGraphExecDestroy(ge);
+    ge = nullptr;
+    // capture on a scratch pass: the captured launches are not executed, so no state moves
+    cudaGraph_t g;
+    CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
+    try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
+      fast_launch_step();
+    } catch (...) {
+      cudaStreamEndCapture(f.s, &g);
+      throw;
+    }
+    CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
+    { const cudaError_t ie_ = cudaGraphInstantiate(&ge, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
+    cudaGraphDestroy(g);
+    kp = f.pdl;
+    kf = kv_fp8_;
+  }
+  return ge;
+}
+
 void Engine::fast_launch_step() {
   FastCtx& f = *fast_;
   cudaStream_t s = f.s;
@@ -423,6 +457,11 @@ void Engine::fast_launch_step() {
   hf.inj = nullptr;
   hc_down(hf, s);
   hc_up_mix(hf, s);
+  if (scr_cur_) {  // SH2: screened lm_head (the graph with it is f.gexec_s)
+    const int nblk = scr_step_t1(s);
+    step_end(f.am_val, f.am_idx, nblk, f.ctl, f.out_tok, s);
+    return;
+  }
   GemvParams g{};
   g.K = 2048;
   g.x = f.bi;
@@ -454,25 +493,10 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
   h.ple_ctx[1] = ple_ctx_[1];
   if (ple_) ple_stage_t1(tok, ple_ctx_);  // PLE offload: this step's 16 rows (the host knows the token and the context)
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
+  // SH2: with the screening head ready, the step without logits for the host (and without the dump hook / taps) runs the screened lm_head: its own graph
+  ScrScope scr_scope_(scr_cur_, scr_ready_ && !logits && !tap_ && !fast_head_dump());
   if (graph && !tap_) {
-    if (!f.gexec || f.g_pdl_key != f.pdl || f.g_fp8_key != kv_fp8_) {
-      if (f.gexec) cudaGraphExecDestroy(f.gexec);
-      f.gexec = nullptr;
-      cudaGraph_t g;
-      CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
-      try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
-        fast_launch_step();
-      } catch (...) {
-        cudaStreamEndCapture(f.s, &g);
-        throw;
-      }
-      CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
-      { const cudaError_t ie_ = cudaGraphInstantiate(&f.gexec, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
-      cudaGraphDestroy(g);
-      f.g_pdl_key = f.pdl;
-      f.g_fp8_key = kv_fp8_;
-    }
-    CUDA_CHECK(cudaGraphLaunch(f.gexec, f.s));
+    CUDA_CHECK(cudaGraphLaunch(fast_graph_exec(), f.s));
   } else {
     fast_launch_step();
   }
@@ -484,6 +508,19 @@ int64_t Engine::fast_step(int64_t tok, bool graph, std::vector<uint16_t>* logits
     CUDA_CHECK(cudaMemcpyAsync(logits->data(), f.logits, (size_t)VOCAB * 2, cudaMemcpyDeviceToHost, f.s));
   }
   CUDA_CHECK(cudaStreamSynchronize(f.s));
+  {  // screen-head study (docs/qwen4_screen_head_plan.md): DGXI_HEAD_DUMP=<file> appends one record per step, the lm_head input f.bi
+     // (H bf16) then the step's bf16 logits (V bf16). Unset (the default): nothing happens. Reads only, after the step's synchronisation.
+    static const char* hd = std::getenv("DGXI_HEAD_DUMP");
+    if (hd && hd[0]) {
+      std::vector<uint16_t> rec((size_t)H + VOCAB);
+      CUDA_CHECK(cudaMemcpy(rec.data(), f.bi, (size_t)H * 2, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(rec.data() + H, f.logits, (size_t)VOCAB * 2, cudaMemcpyDeviceToHost));
+      if (FILE* fp = std::fopen(hd, "ab")) {
+        std::fwrite(rec.data(), 2, rec.size(), fp);
+        std::fclose(fp);
+      }
+    }
+  }
   if (ple_) ple_consume_check();  // PLE offload: nothing of this step is used (token, logits, position) when a staged-row check failed
   pos_ = o.pos;
   ple_ctx_[0] = o.ple_ctx[0];
@@ -515,27 +552,10 @@ std::vector<int64_t> Engine::fast_generate(int64_t tok, int n, bool graph) {
   h.ple_ctx[0] = ple_ctx_[0];
   h.ple_ctx[1] = ple_ctx_[1];
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
+  ScrScope scr_scope_(scr_cur_, scr_ready_ && !fast_head_dump());  // SH2: the screened lm_head when ready (its own graph)
   if (graph) {
-    if (!f.gexec || f.g_pdl_key != f.pdl || f.g_fp8_key != kv_fp8_) {
-      CUDA_CHECK(cudaStreamSynchronize(f.s));
-      if (f.gexec) cudaGraphExecDestroy(f.gexec);
-      f.gexec = nullptr;
-      // capture on a scratch pass: the captured launches are not executed, so no state moves
-      cudaGraph_t g;
-      CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
-      try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
-        fast_launch_step();
-      } catch (...) {
-        cudaStreamEndCapture(f.s, &g);
-        throw;
-      }
-      CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
-      { const cudaError_t ie_ = cudaGraphInstantiate(&f.gexec, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
-      cudaGraphDestroy(g);
-      f.g_pdl_key = f.pdl;
-      f.g_fp8_key = kv_fp8_;
-    }
-    for (int i = 0; i < n; ++i) CUDA_CHECK(cudaGraphLaunch(f.gexec, f.s));
+    cudaGraphExec_t ge = fast_graph_exec();
+    for (int i = 0; i < n; ++i) CUDA_CHECK(cudaGraphLaunch(ge, f.s));
   } else {
     for (int i = 0; i < n; ++i) fast_launch_step();
   }
@@ -567,28 +587,13 @@ std::vector<double> Engine::fast_time(int steps, bool graph) {
   h.ple_ctx[1] = ple_ctx_[1];
   CUDA_CHECK(cudaMemcpyAsync(f.ctl, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
   CUDA_CHECK(cudaStreamSynchronize(f.s));
-  if (graph && (!f.gexec || f.g_pdl_key != f.pdl || f.g_fp8_key != kv_fp8_)) {
-    if (f.gexec) cudaGraphExecDestroy(f.gexec);
-    f.gexec = nullptr;
-    cudaGraph_t g;
-    CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
-    try {  // review 2 (C3): a failed capture must not leave the stream in capture mode
-      fast_launch_step();
-    } catch (...) {
-      cudaStreamEndCapture(f.s, &g);
-      throw;
-    }
-    CUDA_CHECK(cudaStreamEndCapture(f.s, &g));
-    { const cudaError_t ie_ = cudaGraphInstantiate(&f.gexec, g, 0); if (ie_ != cudaSuccess) { cudaGraphDestroy(g); CUDA_CHECK(ie_); } }  // review 3 (q10 H12): no leaked cudaGraph_t
-    cudaGraphDestroy(g);
-    f.g_pdl_key = f.pdl;
-    f.g_fp8_key = kv_fp8_;
-  }
+  ScrScope scr_scope_(scr_cur_, scr_ready_ && !fast_head_dump());  // SH2
+  cudaGraphExec_t ge = graph ? fast_graph_exec() : nullptr;
   std::vector<cudaEvent_t> ev(steps + 1);
   for (auto& e : ev) CUDA_CHECK(cudaEventCreate(&e));
   CUDA_CHECK(cudaEventRecord(ev[0], f.s));
   for (int i = 0; i < steps; ++i) {
-    if (graph) CUDA_CHECK(cudaGraphLaunch(f.gexec, f.s));
+    if (graph) CUDA_CHECK(cudaGraphLaunch(ge, f.s));
     else fast_launch_step();
     CUDA_CHECK(cudaEventRecord(ev[i + 1], f.s));
   }

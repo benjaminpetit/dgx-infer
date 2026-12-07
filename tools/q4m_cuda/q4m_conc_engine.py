@@ -287,6 +287,9 @@ def e2e(a):
             t = eng.spec_begin_slot(slot, np.array(prompts[nm][0], dtype=np.int64), -1, 0.0, True, True, 64, [], 1024, temperature=temperature, top_k=top_k,
                                     seed=seed)
             toks[slot] = [int(t)]
+        if i == 0:  # A3: the sequence in slot 0 must hold DFlash when it joins the batch (without DGXI_DF_SAMPLED=1 it would draft with MTP)
+            df0 = float(eng.spec_stats_slot(0)["df"])
+            print(f"slot 0 spec_stats df = {df0}", flush=True)
         while min(len(toks[0]), len(toks[1])) < n_tok:
             outs = eng.spec_cycle_batch([0, 1, 2, 3])
             for slot, o in enumerate(outs):
@@ -327,7 +330,9 @@ def e2e(a):
     det = d1 == d2
     ok = ok and det
     print(f"{'PASS' if det else 'FAIL'} same seeds + same neighbours -> identical tokens (4 sequences x ~40 tokens)", flush=True)
-    res = dict(N=N, rows=rows, deterministic=det, ok=ok)
+    ok = ok and df0 == 1.0
+    print(f"{'PASS' if df0 == 1.0 else 'FAIL'} slot 0 drafted with DFlash before joining the batch (spec_stats df = {df0})", flush=True)
+    res = dict(N=N, rows=rows, deterministic=det, ok=ok, df_slot0=df0, env={k: v for k, v in os.environ.items() if k.startswith("DGXI_")})
     if a.json:
         json.dump(res, open(a.json, "w"), indent=1)
     sys.exit(0 if ok else 1)

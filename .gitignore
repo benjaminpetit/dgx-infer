@@ -12,4 +12,5 @@ goldens/long/*/*
 goldens/long/l192k/
 goldens/long/l256k/
 goldens/long/n256k_*/
+docs/a1/data/
 goldens/
