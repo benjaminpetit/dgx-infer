@@ -14,6 +14,7 @@
 #include <optional>
 
 #include "engine_q4m/engine.hpp"
+#include "engine_q4m/dflash_sample.hpp"  // S3
 // ---- LX begin
 #include <map>
 namespace q4m {
@@ -29,6 +30,7 @@ std::map<std::string, double> lx_attn_check(int N, int T, uint32_t seed);
 #include "engine_q4m/weights.hpp"
 
 namespace nb = nanobind;
+namespace q4m { void set_dflash_default(bool); }  // dflash_q4m.cpp
 
 namespace {
 nb::dict config_dict(const std::string& model_dir) {
@@ -291,6 +293,7 @@ struct PyEngine {
     }
     nb::gil_scoped_release rel;
     e = std::make_unique<q4m::Engine>(dir, c);
+    e->df_autoload();  // S2: DGXI_SPEC_DRAFTER=dflash loads the drafter now (throws if it cannot)
   }
 };
 }  // namespace
@@ -396,6 +399,7 @@ ServeEngine* serve_load(const std::string& dir, const nb::dict& o) {
   {
     nb::gil_scoped_release rel;
     e = std::make_unique<q4m::Engine>(dir, c);
+    e->df_autoload();  // S2: DGXI_SPEC_DRAFTER=dflash loads the drafter now (throws if it cannot)
     if (!dv_order.empty()) e->set_draft_order(read_draft_order(dv_order));  // before slots_init / batch_warm (graphs)
     e->set_attn_lanes(lanes);
   }
@@ -735,6 +739,51 @@ NB_MODULE(_dgxi_q4m, m) {
         nb::gil_scoped_release rel;
         return p.e->spec_stats();
       })
+      // ---- S2 DFlash2 drafter (dflash_q4m.cpp)
+      .def("df_load", [](PyEngine& p, const std::string& dir) {
+        nb::gil_scoped_release rel;
+        p.e->df_load(dir);
+      }, nb::arg("dir"))
+      .def("df_loaded", [](PyEngine& p) { return p.e->df_loaded(); })
+      .def("df_info", [](PyEngine& p) { return p.e->df_info(); })
+      .def("df_set_skip", [](PyEngine& p, int mask) { p.e->df_set_skip(mask); }, nb::arg("mask"))
+      .def("df_set_dump", [](PyEngine& p, bool on) { p.e->df_set_dump(on); }, nb::arg("on"))
+      .def("df_dump_take", [](PyEngine& p) {
+        std::vector<q4m::Engine::DfRound> rs = p.e->df_dump_take();
+        nb::list out;
+        for (auto& r : rs) {
+          nb::dict d;
+          d["pos0"] = r.pos0;
+          d["T"] = r.T;
+          d["c"] = r.c;
+          d["anchor"] = r.anchor;
+          d["k"] = r.k;
+          d["taps"] = np16(r.taps, {r.taps.size() / 10240, (size_t)10240});
+          d["draft"] = make_np<int32_t>(r.draft.data(), {r.draft.size()});
+          d["cand_tok"] = make_np<int32_t>(r.cand_tok.data(), {(size_t)r.k, (size_t)16});
+          d["cand_val"] = make_np<float>(r.cand_val.data(), {(size_t)r.k, (size_t)16});
+          d["scores"] = make_np<float>(r.scores.data(), {(size_t)r.k, (size_t)16});
+          out.append(d);
+        }
+        return out;
+      })
+      .def("df_test_draft", [](PyEngine& p, U16 taps, int pos0, int anchor, int k, bool reset_ring, int nd) {
+        if (taps.ndim() != 2 || taps.shape(1) != 10240) throw std::runtime_error("df_test_draft: taps must be [n][10240] bf16 bits");
+        const int n = (int)taps.shape(0);
+        q4m::Engine::DfSeamOut o;
+        {
+          nb::gil_scoped_release rel;
+          o = p.e->df_test_draft(taps.data(), n, pos0, anchor, k, reset_ring, nd);
+        }
+        nb::dict d;
+        d["draft"] = make_np<int32_t>(o.draft.data(), {o.draft.size()});
+        d["idx"] = make_np<int32_t>(o.idx.data(), {o.idx.size()});
+        d["cand_tok"] = make_np<int32_t>(o.cand_tok.data(), {(size_t)k, (size_t)16});
+        d["cand_val"] = make_np<float>(o.cand_val.data(), {(size_t)k, (size_t)16});
+        d["scores"] = make_np<float>(o.scores.data(), {(size_t)k, (size_t)16});
+        d["hid"] = np16(o.hid, {(size_t)k + 1, (size_t)2048});
+        return d;
+      }, nb::arg("taps"), nb::arg("pos0"), nb::arg("anchor"), nb::arg("k") = 3, nb::arg("reset_ring") = true, nb::arg("nd") = 0)
       .def("spec_profile", [](PyEngine& p, int T, int iters, bool chain) {
         nb::gil_scoped_release rel;
         return p.e->spec_profile(T, iters, chain);
@@ -826,6 +875,23 @@ NB_MODULE(_dgxi_q4m, m) {
         return d;
       }, nb::arg("row"), nb::arg("x"), nb::arg("n"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f,
          nb::arg("repetition_penalty") = 1.f, nb::arg("presence_penalty") = 0.f, nb::arg("frequency_penalty") = 0.f, nb::arg("seed") = (uint64_t)0)
+      .def("spec_m1_test", [](PyEngine& p, U16 plog, U16 qlog, I32 map, int K, int n_trials, float temperature, int top_k, float top_p, float min_p, uint64_t seed) {
+        if (plog.ndim() != 2 || qlog.ndim() != 2 || plog.shape(0) != qlog.shape(0)) throw std::runtime_error("spec_m1_test: p logits [L][V], q logits [L][nd]");
+        const int L = (int)plog.shape(0), V = (int)plog.shape(1), nd = (int)qlog.shape(1);
+        if (map.size() != 0 && (int)map.size() != nd) throw std::runtime_error("spec_m1_test: map [nd] or empty");
+        q4m::Engine::SamplingParams sp = mk_sp(temperature, top_k, top_p, min_p, 1.f, 0.f, 0.f, seed);
+        std::vector<uint64_t> h1, h2, hc;
+        {
+          nb::gil_scoped_release rel;
+          p.e->spec_m1_seam(sp, plog.data(), qlog.data(), L, V, nd, map.size() ? map.data() : nullptr, K, n_trials, h1, h2, hc);
+        }
+        nb::dict r;
+        r["h1"] = make_np<uint64_t>(h1.data(), {(size_t)V});
+        r["h2"] = make_np<uint64_t>(h2.data(), {(size_t)V, (size_t)V});
+        r["hc"] = make_np<uint64_t>(hc.data(), {(size_t)(K + 1)});
+        return r;
+      }, nb::arg("p_logits"), nb::arg("q_logits"), nb::arg("map"), nb::arg("K"), nb::arg("n_trials"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0,
+         nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("seed") = (uint64_t)1)
       .def("spec_accept_test", [](PyEngine& p, F32 pr, I32 d, int K, int n_trials, uint64_t seed) {
         const int V = (int)pr.shape(1), L = (int)pr.shape(0);
         if (K < 1 || K > 7 || L < K + 2 || (int)d.size() < K + 2) throw std::runtime_error("spec_accept_test: p [K+2][V], d [K+2]");
@@ -978,10 +1044,13 @@ NB_MODULE(_dgxi_q4m, m) {
         d["cow_bytes"] = st.cow_bytes;
         d["snaps"] = st.snaps;
         d["ckpts"] = st.ckpts;
+        d["drafter"] = st.drafter;  // S4: 1 = DFlash2, 0 = MTP
+        d["drafter_end"] = st.drafter_end;
         if (st.has_digest) {
           nb::list dg;
           for (int i = 0; i < 4; ++i) dg.append(st.digest[i]);
           d["digest"] = dg;
+          d["df_ring_hash"] = st.df_ring_hash;  // S4
         }
         if (st.has_end_digest) {
           nb::list dg;
@@ -1095,6 +1164,7 @@ NB_MODULE(_dgxi_q4m, m) {
         d["protected"] = c.protected_n;
         d["bytes"] = c.bytes;
         d["entry_bytes"] = c.entry_bytes;
+        d["entry_host_bytes"] = c.entry_host_bytes;  // S4: host part of entry_bytes (bytes - entry_host_bytes = device bytes)
         d["store_bytes"] = c.store_bytes;
         d["budget"] = c.budget;
         d["page_bytes"] = c.page_bytes;
@@ -1246,6 +1316,51 @@ NB_MODULE(_dgxi_q4m, m) {
       if (r.bytes >= min_bytes) out.append(nb::make_tuple(r.tag, r.bytes, r.host));
     return out;
   }, nb::arg("min_bytes") = 0);
+  m.def("set_q_draft_default", [](bool on) { q4m::set_q_draft_default(on); }, nb::arg("on"));  // M1: process-wide default of SpecOpts.q_draft (env DGXI_SPEC_Q=0 at start)
+  m.def("q_draft_default", []() { return q4m::q_draft_default(); });
+  // K2: sample_rows launches built on the multi-block chain / on the single-block fallback, as [chain, fallback] (a synthetic seam must show 0 fallbacks)
+  m.def("sampler_counts", []() {
+    unsigned long long c = 0, f = 0;
+    q4m::sample_rows_counts(&c, &f);
+    std::vector<uint64_t> v{(uint64_t)c, (uint64_t)f};
+    return make_np<uint64_t>(v.data(), {(size_t)2});
+  });
+  m.def("set_dflash_default", [](bool on) { q4m::set_dflash_default(on); }, nb::arg("on"));  // S2: process-wide default of SpecOpts.drafter (1 = DFlash2; env DGXI_SPEC_DRAFTER=dflash at start)
+  m.def("dflash_default", []() { return q4m::df_default_drafter() == 1; });
+  // S3: the production DFlash sampled walk + sample_rows + accept kernels on synthetic rows (gate 1; no engine needed)
+  m.def("df_sample_test", [](U16 plog, I32 cand_tok, F32 cand_val, U16 g, U16 pred, U16 succ, I32 anchors, int K, int n_trials, float temperature, int top_k,
+                             float top_p, float min_p, uint64_t seed) {
+    if (plog.ndim() != 2 || cand_tok.ndim() != 2 || cand_val.ndim() != 2 || g.ndim() != 2 || pred.ndim() != 2 || succ.ndim() != 2 || anchors.size() != 2)
+      throw std::runtime_error("df_sample_test: p logits [L][V], cand_tok / cand_val [L][16], g [L][256], pred / succ [V][256], anchors [2]");
+    const int L = (int)plog.shape(0), V = (int)plog.shape(1);
+    if (cand_tok.shape(0) < (size_t)L || cand_tok.shape(1) != 16 || cand_val.shape(0) < (size_t)L || g.shape(0) < (size_t)L || g.shape(1) != 256 ||
+        pred.shape(0) != (size_t)V || succ.shape(0) != (size_t)V || pred.shape(1) != 256 || succ.shape(1) != 256 || !(temperature > 0.f))
+      throw std::runtime_error("df_sample_test: bad shapes / temperature");
+    q4m::SampDev sd{};
+    sd.temperature = temperature;
+    sd.top_p = top_p;
+    sd.min_p = min_p;
+    sd.rep = 1.f;
+    sd.pres = 0.f;
+    sd.freq = 0.f;
+    sd.top_k = top_k;
+    sd.v_valid = V;
+    sd.flags = 0;
+    sd.seed = seed;
+    std::vector<uint64_t> h1(V, 0), h2((size_t)V * V, 0), hc(16, 0);
+    {
+      nb::gil_scoped_release rel;
+      q4m::df_sample_test(plog.data(), L, V, cand_tok.data(), cand_val.data(), g.data(), pred.data(), succ.data(), anchors.data(), K, n_trials, sd,
+                          reinterpret_cast<unsigned long long*>(h1.data()), reinterpret_cast<unsigned long long*>(h2.data()),
+                          reinterpret_cast<unsigned long long*>(hc.data()));
+    }
+    nb::dict r;
+    r["h1"] = make_np<uint64_t>(h1.data(), {(size_t)V});
+    r["h2"] = make_np<uint64_t>(h2.data(), {(size_t)V, (size_t)V});
+    r["hc"] = make_np<uint64_t>(hc.data(), {(size_t)(K + 1)});
+    return r;
+  }, nb::arg("p_logits"), nb::arg("cand_tok"), nb::arg("cand_val"), nb::arg("g"), nb::arg("pred"), nb::arg("succ"), nb::arg("anchors"), nb::arg("K"),
+     nb::arg("n_trials"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0, nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("seed") = (uint64_t)1);
   m.def("config", &config_dict, nb::arg("model_dir"));
   m.def("check_load", &check_load, nb::arg("model_dir"), nb::arg("layers") = std::vector<int>{}, nb::arg("ple") = true,
         nb::arg("lm_head") = true, nb::arg("mtp") = true, nb::arg("experts") = true, nb::arg("verify") = true);

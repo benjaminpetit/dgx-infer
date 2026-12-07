@@ -236,6 +236,26 @@ def sampled(a):
         json.dump(res, open(a.json, "w"), indent=1)
 
 
+def sampbatch(a):
+    """M1.R check (docs/qwen4_results.md): batched (4 sequences, K = 1) sampled token dump with fixed seeds and settings, M1 untouched (the build's own default);
+    two builds (main before M1, current) must give identical tokens."""
+    eng = mk_engine(a)
+    prompts = build_prompts(a.model, a.prompts.split(","))
+    names = list(prompts)[:4]
+    settings = [dict(temperature=1.0, top_k=20, top_p=0.95), dict(temperature=0.7, top_p=0.9), dict(temperature=1.3, top_k=50, min_p=0.02),
+                dict(temperature=0.9, top_k=40, repetition_penalty=1.1, presence_penalty=0.5, frequency_penalty=0.3)]
+    out = {}
+    for rot in range(len(settings)):
+        for seed in (21, 22):
+            seqs = [Seq(n, prompts[n][0], i, a.n, STOP, sample=dict(settings[(i + rot) % len(settings)], seed=seed * 10 + i)) for i, n in enumerate(names)]
+            drive(eng, seqs)
+            for i, s in enumerate(seqs):
+                out[f"rot{rot}|seed{seed}|{s.name}"] = [int(t) for t in s.toks]
+    if a.json:
+        json.dump(out, open(a.json, "w"))
+    print("batched sampled dump:", len(out), "sequences", flush=True)
+
+
 def e2e(a):
     """Distribution gate of batch-mode sampling (the Q5 e2e_dist protocol): the first 5 tokens of N sampled generations of two prompts, each run in a batch of 4
     live sequences (the other two slots run other prompts with their own seeds), against N independent non-speculative sampled generations (two-sample chi-square,
@@ -315,7 +335,7 @@ def e2e(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["stage0", "greedy", "sampled", "e2e"])
+    ap.add_argument("mode", choices=["stage0", "greedy", "sampled", "e2e", "sampbatch"])
     ap.add_argument("--N", type=int, default=1200)
     ap.add_argument("--model", default="/model")
     ap.add_argument("--prompts", default="strata128,bench128,chat1,code2")
@@ -329,7 +349,7 @@ def main():
     ap.add_argument("--arena-mib", type=int, default=6144)
     ap.add_argument("--json", default="")
     a = ap.parse_args()
-    {"stage0": stage0, "greedy": greedy, "sampled": sampled, "e2e": e2e}[a.mode](a)
+    {"stage0": stage0, "greedy": greedy, "sampled": sampled, "e2e": e2e, "sampbatch": sampbatch}[a.mode](a)
 
 
 if __name__ == "__main__":

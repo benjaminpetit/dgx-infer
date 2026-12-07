@@ -216,6 +216,13 @@ class Gen:
             conc = (f" slot={st['slot']} active<={st.get('peak_active', 0)} cycles={st.get('solo_cycles', 0)}solo+{st.get('batch_cycles', 0)}batch"
                     f" pf_wait={st.get('prefill_wait_ms', 0):.0f}ms pf_chunks={st.get('prefill_chunks', 0)}")
         # ---- end Q9
+        if st and "drafter" in st:  # S4: drafter used (dflash / mtp; dflash->mtp = given up for a batched cycle), accepted tokens per position (acc / tries)
+            drf = ("mtp", "dflash")[int(st.get("drafter", 0) or 0)]
+            if int(st.get("drafter", 0) or 0) and not int(st.get("drafter_end", 0) or 0):
+                drf = "dflash->mtp"
+            tr, ac = st.get("tries") or [], st.get("acc") or []
+            pos = "/".join(f"{(a / t):.2f}" for a, t in list(zip(ac, tr))[:3] if t) if tr else ""
+            conc += f" drafter={drf}" + (f" acc_pos={pos}" if pos else "")
         log.info("%s P=%d cached=%d(%s) completion=%d ttft_engine=%.0fms ttft_http=%.0fms queue=%.0fms decode=%.1f tok/s "
                  "tok/cycle=%.2f finish=%s%s%s%s", self.api, self.P, st.get("cached_tokens", 0) or 0, src, n, st.get("ttft_ms", 0) or 0,
                  http_ttft, st.get("queue_ms", 0) or 0, tps, tpc, self.finish,

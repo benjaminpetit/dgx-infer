@@ -90,6 +90,8 @@ void Engine::slot_swap(Slot& s) {
     }
     std::swap(S.sampling, x.sampling);
     std::swap(S.samp_ready, x.samp_ready);
+    std::swap(S.df, x.df);  // S2 (DFlash2): which drafter the sequence in this slot uses
+    std::swap(S.df_k, x.df_k);
     std::swap(S.run, x.run);
   }
 }
@@ -122,6 +124,7 @@ void Engine::slot_bind(int i) {
     S.samp = S.sampB + i;
     S.counts = S.countsB + (size_t)i * VOCAB;
     S.pbits = S.pbitsB + (size_t)i * (VOCAB / 32 + 2);
+    S.qtok = S.qtokB + (size_t)i * 8 * VOCAB;
   }
 }
 
@@ -132,6 +135,7 @@ void Engine::slots_init(int n, int cap_other) {
   cap_other = std::min(cap_other, cfg_.max_seq);
   fast_alloc();
   spec_alloc();
+  df_autoload();  // S2: fail fast at startup if DFlash is the default drafter and cannot be loaded
   DevMemTag tag("slot");
   // review 3 (q10 M3): strong exception safety: a failed allocation (OOM) leaves the engine exactly as it was (one slot, nothing half-built, slots_init callable again)
   try {
@@ -261,6 +265,9 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   }
   xb.sampling = xa.sampling;
   xb.samp_ready = xa.samp_ready;
+  xb.df = xa.df;  // S2
+  if (df_owner_slot_ == src) df_owner_slot_ = dst;  // S3 review (S2 finding): ownership moves with the sequence
+  xb.df_k = xa.df_k;
   xb.nd = xa.nd;
   xb.gnd = xa.gnd;
   // device blocks of the speculation (per slot index): the SpecDev block (max_seq / max_new of the new slot), the drafter row, the sampler block, counts, prompt bits
@@ -278,6 +285,7 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   CUDA_CHECK(cudaMemcpy(S.mx2B + (size_t)dst * H4, S.mx2B + (size_t)src * H4, (size_t)H4 * 2, cudaMemcpyDeviceToDevice));
   CUDA_CHECK(cudaMemcpy(S.sampB + dst, S.sampB + src, sizeof(SampDev), cudaMemcpyDeviceToDevice));
   CUDA_CHECK(cudaMemcpy(S.countsB + (size_t)dst * VOCAB, S.countsB + (size_t)src * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(S.qtokB + (size_t)dst * 8 * VOCAB, S.qtokB + (size_t)src * 8 * VOCAB, (size_t)8 * VOCAB * 4, cudaMemcpyDeviceToDevice));  // M1: the pending drafts' q
   CUDA_CHECK(cudaMemcpy(S.pbitsB + (size_t)dst * (VOCAB / 32 + 2), S.pbitsB + (size_t)src * (VOCAB / 32 + 2), (size_t)(VOCAB / 32 + 2) * 4, cudaMemcpyDeviceToDevice));
   // the source is free
   xa.active = false;

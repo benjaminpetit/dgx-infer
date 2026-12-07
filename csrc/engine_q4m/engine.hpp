@@ -17,6 +17,8 @@ namespace q4m {
 
 struct FastCtl;  // fast.hpp (Q5 declarations below only name pointers to it)
 struct SpecDev;  // spec.hpp
+bool q_draft_default();  // spec.hpp (M1: sampled drafts for requests with temperature > 0; DGXI_SPEC_Q=0 turns it off)
+int df_default_drafter();  // dflash_q4m.cpp (S2: 1 = DFlash2 block drafter by default; env DGXI_SPEC_DRAFTER=dflash or set_dflash_default(true); default 0 = MTP)
 class PleStage;  // ple_q4m_stage.hpp (PLE n-gram offload)
 class VisionTower;  // vis_q4m.hpp (phase V: image input)
 struct PleStats;
@@ -150,6 +152,8 @@ class Engine {
     int chunk = 1024;        // prefill chunk (also the drafter prefill chunk)
     int draft_vocab = 65536; // > 0: the drafter scores only the first N lm_head rows (a draft-vocabulary subset: BPE ids are roughly frequency ordered; the verify is exact either way); 0 = all rows
     bool sample = false;     // exact rejection sampling (SpecSampling) instead of greedy acceptance
+    int drafter = df_default_drafter();  // S2: 0 = MTP chain drafter, 1 = DFlash2 block drafter (greedy requests of a single sequence; sampled / resumed / batched requests use MTP)
+    bool q_draft = q_draft_default();  // M1: drafts of a request with temperature > 0 are drawn from the drafter's distribution q and verified with min(1, p / q) and the residual max(p - q, 0) (Leviathan); false: deterministic argmax drafts, accept with p(draft)
     // Q7 serving (csrc/engine_q4m/session.cpp). resume > 0: the state was restored (restore()) to a snapshot taken at position `resume` of the same
     // prompt (a multiple of the prefill chunk): spec_begin skips the reset and prefills only prompt[resume..). snap_at > 0 (multiple of the chunk,
     // > resume, < prompt size): snapshot() is taken when the prefill reaches that position. cancel: polled between prefill chunks (SpecCancelled).
@@ -165,6 +169,9 @@ class Engine {
     // The prefill is bitwise chunk invariant (Q4), so the state at every grid row is that of a 1024-row run.
     int compute_chunk = 0;
     std::function<int(int)> next_stop;
+    // S4: the drafter ring (DFlash2 draft K / V ring, Engine::df_snap_bytes() bytes) saved in the restored snapshot (LightSnap::df); null = the entry has none (the
+    // resumed request then uses MTP). Read by pf_start only, never kept.
+    const DeviceBuffer* df_ring = nullptr;
   };
   struct SpecCancelled : std::runtime_error {
     SpecCancelled() : std::runtime_error("cancelled") {}
@@ -227,6 +234,9 @@ class Engine {
                          std::vector<float>& p, std::vector<float>& pacc, std::vector<int32_t>& res, std::vector<int32_t>& full, int flags);
   void spec_sampler_draws(const SamplingParams& sp, const uint16_t* row, int x, int n, std::vector<float>& pa, std::vector<int32_t>& rr,
                           std::vector<int32_t>& ff);
+  // M1 seam: the production draft_sample / sample_rows / accept kernels on synthetic rows (p logits [L][V], q logits [L][nd] bf16 bits, optional position -> token map)
+  void spec_m1_seam(const SamplingParams& sp, const uint16_t* plog, const uint16_t* qlog, int L, int V, int nd, const int32_t* map, int K, int n_trials,
+                    std::vector<uint64_t>& h1, std::vector<uint64_t>& h2, std::vector<uint64_t>& hc);
   void spec_accept_seam(const float* p, const int32_t* d, int L, int V, int K, int n_trials, uint64_t seed, std::vector<uint64_t>& h1, std::vector<uint64_t>& h2,
                         std::vector<uint64_t>& hc);
 
@@ -346,6 +356,7 @@ class Engine {
   void spec_launch_chain(int = 0);
   void spec_launch_mtp_rows(int T, const bf16* hid, const FastCtl* ctl, bf16* Xout, const int32_t* act);
   void spec_launch_ple_rows(int T, bf16* X);
+  bf16* tap_bi_ = nullptr;  // K1 fix 5: set by df_launch_verify around a tap layer: spec_launch_layer_rows' attn HC pair also writes its bi here
   void spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, const FastCtl* ctl, bool mtp, const int32_t* act);
   void spec_run_graph(int key, bool graph, void (Engine::*launch)(int), int arg);
 
@@ -383,6 +394,7 @@ class Engine {
     int n = 0, rows = 0;
     int slot[4] = {0, 0, 0, 0}, row0[4] = {0, 0, 0, 0}, T[4] = {2, 2, 2, 2};
     bool samp[4] = {false, false, false, false};
+    bool m1[4] = {false, false, false, false};  // M1: the sequence's drafts are sampled from q
     int nd = 65536;
     int row_group[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   } bplan_;
@@ -445,7 +457,9 @@ class Engine {
     DeviceBuffer rec;  // [per GDN layer: hist, S][PLE history]
     int pos = 0;
     int64_t ple_ctx[2] = {0, 0};
-    size_t bytes = 0;
+    size_t bytes = 0;  // device bytes of the snapshot: rec (+ df)
+    DeviceBuffer df;   // S4: DFlash2 draft K / V ring at `pos` (positions [pos - 2048, pos)); empty if the request that took the snapshot did not use DFlash
+    bool has_df = false;
   };
   size_t snap_light_bytes() const;
   size_t page_bytes() const;  // bytes of one page over every attention entry (kc, vc, raw; the MTP drafter included)
@@ -535,6 +549,60 @@ class Engine {
   void vis_slot_move(int src, int dst);
   std::unique_ptr<VisionTower> vis_;
   VisSeq vseq_[kMaxSlots];
+
+ public:
+  // ================================================================================================================
+  // S2 DFlash2 block drafter (csrc/engine_q4m/dflash_q4m.{hpp,cu,cpp}; docs/qwen4_dflash_plan.md). Self-contained section: new members only.
+  // drafter of 5 small layers (W8A16 by default, BF16 with DGXI_DF_WFMT=bf16) reading the block_input of target layers 20 / 24 / 28 / 32 / 36; greedy solo cycle (SpecOpts.drafter = 1).
+  // ================================================================================================================
+  void df_load(const std::string& dir);  // checkpoint dir (config.json + model.safetensors); idempotent
+  void df_autoload();                      // DGXI_SPEC_DRAFTER=dflash (default drafter): load DGXI_DFLASH_DIR now, throw if it cannot be loaded (called at engine / slots start)
+  bool df_loaded() const { return df_ != nullptr; }
+  struct DfSeamOut {
+    std::vector<int32_t> draft, cand_tok, idx;
+    std::vector<float> cand_val, scores;
+    std::vector<uint16_t> hid;  // [k + 1][2048] final-normed hidden of the query rows
+  };
+  // Test seam: the drafter on explicit tap rows. taps [n][10240] bf16 bits = the context rows of positions pos0 .. pos0 + n - 1 (reset_ring: the ring is cleared first),
+  // then a query block of k + 1 rows at positions pos0 + n .. with `anchor` as row 0. nd = rows of the head (0: all).
+  DfSeamOut df_test_draft(const uint16_t* taps, int n, int pos0, int anchor, int k, bool reset_ring, int nd);
+  struct DfRound {  // dump of one DFlash cycle (df_set_dump)
+    int pos0 = 0, T = 0, c = 0, anchor = 0, k = 0;
+    std::vector<uint16_t> taps;  // [T][10240] tap rows of the verify rows
+    std::vector<int32_t> draft, cand_tok;
+    std::vector<float> cand_val, scores;
+  };
+  void df_set_skip(int mask);  // timing seam: skips stages of the drafter (output of the drafter is then meaningless, never exactness)
+  void df_set_dump(bool on);
+  std::vector<DfRound> df_dump_take();
+  std::map<std::string, double> df_info();
+  // S4 (prefix cache + DFlash): bytes of the drafter ring a snapshot of the bound slot carries now (0: the bound sequence does not use DFlash); the ring of the bound
+  // sequence is brought up to the snapshot position and copied (called by snap_save_light); pf_start copies a restored ring back (SpecOpts.df_ring).
+  size_t df_snap_bytes() const;
+  void df_snap_save(LightSnap& s);
+  bool df_active() const;  // the bound slot's sequence drafts with DFlash now (stats)
+  uint64_t df_ring_hash() const { return df_ring_hash_; }  // test seam (env DGXI_DF_RING_HASH): hash of the ring rows of the last prefill's window, taken at pf_finish
+
+ private:
+  struct DfCtx;
+  std::shared_ptr<DfCtx> df_;
+  int df_owner_slot_ = -1;  // the slot whose sequence owns the (single, per engine) DFlash drafter state; -1 = none
+  bool df_owner_busy();     // another slot's live DFlash sequence owns it
+  bool df_ptap_ = false;  // prefill tap hook armed (pf_layer copies the attention-side block input of the tap layers into the drafter's tap ring)
+  void df_alloc();
+  void df_ensure();
+  void df_launch_verify(int T);
+  void df_ctx_run(int M, const bf16* const* xs, int xstride, const int32_t* posp);
+  void df_ctx_ring(int pos_first, int M);
+  void df_ctx_run_pg(int M, const bf16* a, const int32_t* posp);  // S4
+  void df_query(int k);
+  std::vector<int32_t> df_cycle();
+  void df_first_draft();
+  void df_sync_ring(int c);                // S4: context step over the prefill tap rows not yet in the ring, up to position c
+  void df_ring_restore(const DeviceBuffer& b);
+  uint64_t df_window_hash(int T);
+  uint64_t df_ring_hash_ = 0;
+  void df_prefill_tap(int L, const bf16* bi, int T, int pos0);
 };
 
 }  // namespace q4m

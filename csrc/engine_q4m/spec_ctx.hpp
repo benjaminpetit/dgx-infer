@@ -66,6 +66,7 @@ struct SpecRun {
   int T = 0, CH = 1024, c0 = 0;
   bool started = false, fast_mtp = true;
   std::vector<uint16_t> hid_last, x4_last;
+  int df_done = 0;  // S4: DFlash draft ring holds the context rows of positions [df_done - 2048, df_done) (restored ring: the resume row; cold: 0)
   std::chrono::steady_clock::time_point t0;
   // Q9b: the prefill step in flight (pf_step_begin .. pf_step_end)
   bool in_step = false;
@@ -128,7 +129,11 @@ struct Engine::SpecCtx {
   uint32_t* pbits = nullptr;
   float* scr = nullptr;
   float* sout = nullptr;  // pacc f32 [8] @0, res i32 [8] @8, full i32 [8] @16
+  float* qtokB = nullptr;  // M1: [kMaxSlots][8][VOCAB] the drafter's distribution q of each pending draft (token space, 0 outside the draft vocabulary)
+  float* qtok = nullptr;   // the bound slot's block
   bool sampling = false;  // the cycles of the current generation sample
+  bool df = false;        // S2: this generation drafts with DFlash2 (set by pf_start; greedy solo requests only)
+  int df_k = 3;           // S2: drafts per DFlash cycle
   bool samp_ready = false;
   SpecRun run;
   // ---- Q9 concurrency: per-slot device blocks (the bound slot i uses base + i); slot_swap points dev / mx2 / samp / counts / pbits at them
@@ -141,6 +146,11 @@ struct Engine::SpecCtx {
   bf16* hrowB = nullptr;       // [kMaxSlots][H] drafter sample hidden of the first draft
   bf16* mlogitsB = nullptr;    // [kMaxSlots][VOCAB] drafter logits of the first draft
 };
+
+// M1: the sequence bound to `S` draws its drafts from q (a sampled request with temperature > 0 that did not opt out); greedy and temperature-0-with-penalties
+// requests keep the deterministic argmax drafts.
+template <class C>
+inline bool spec_m1_on(const C& S) { return S.sampling && S.o.q_draft && S.o.sp.temperature > 0.f; }  // (S3 review: the batch handoff sets q_draft itself, spec_batch.cpp)
 
 // Per-slot state that lives in the FastCtl / PfImpl / SpecCtx members while the slot is bound (slot_swap exchanges it with the parked copy here).
 struct Engine::SlotX {
@@ -170,6 +180,8 @@ struct Engine::SlotX {
   int64_t n_cycles = 0, n_tokens = 0, n_rows = 0;
   double alpha_num[8] = {0}, alpha_den[8] = {0};
   bool sampling = false, samp_ready = false;
+  bool df = false;  // S2
+  int df_k = 3;
   SpecRun run;  // resumable prefill (pf_start / pf_step / pf_finish)
 };
 

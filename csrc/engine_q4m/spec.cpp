@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -51,7 +52,7 @@ void Engine::spec_alloc() {
   fast_alloc();
   auto sp = std::make_shared<SpecCtx>();
   SpecCtx& S = *sp;
-  S.pool = DeviceBuffer::alloc((size_t)200 << 20);
+  S.pool = DeviceBuffer::alloc((size_t)240 << 20);
   CUDA_CHECK(cudaMemset(S.pool.ptr, 0, S.pool.bytes));  // review 3 (q10 H9): scratch the chain-skip path reads before any kernel wrote it (S.mctl1)
   S.devB = S.take<SpecDev>(kMaxSlots);  // Q9: one block per slot; S.dev follows the bound slot
   S.dev = S.devB;
@@ -81,6 +82,8 @@ void Engine::spec_alloc() {
   S.pbits = S.pbitsB;
   S.scr = S.take<float>((size_t)TMAX * VOCAB);
   S.sout = S.take<float>(64);
+  S.qtokB = S.take<float>((size_t)kMaxSlots * 8 * VOCAB);  // M1 (zeroed with the pool; pf_finish resets the bound slot's block)
+  S.qtok = S.qtokB;
   int ngdn = 0;
   S.gi.assign(c_.n_layers, -1);
   for (int L = 0; L < c_.n_layers; ++L)
@@ -215,6 +218,7 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
   hc.part = B.part;
   hc.rr = B.rr;
   hc.bi = B.bi;
+  hc.bi2 = mtp ? nullptr : tap_bi_;  // K1 fix 5: the DFlash tap of this layer is exactly this pair's output
   hc.inj = B.inj_a;
   rhc_down(hc, s);
   rhc_up_mix(hc, s);
@@ -370,6 +374,7 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
   hm.inject = lw.mlp_hc.inject.w.as<bf16>();
   hm.up = lw.mlp_hc.up.w.as<bf16>();
   hm.inj = B.inj_m;
+  hm.bi2 = nullptr;
   rhc_down(hm, s);
   rhc_up_mix(hm, s);
   PROF("hc_mlp");
@@ -471,6 +476,8 @@ void Engine::spec_launch_mtp_rows(int T, const bf16* hid, const FastCtl* ctl, bf
   rhc_up_mix(hf, s);
 }
 
+// NOTE (S2): Engine::df_launch_verify (dflash_q4m.cpp) is a duplicate of this function with the DFlash taps, context step and drafter added; a change here must
+// be made there too (the gate s2_gates.py exact and the Q5 G3 gate with DGXI_SPEC_DRAFTER=dflash catch a divergence).
 void Engine::spec_launch_verify(int T) {
   FastCtx& f = *fast_;
   SpecCtx& S = *spec_;
@@ -532,6 +539,10 @@ void Engine::spec_launch_verify(int T) {
     sa.pacc = S.sout;
     sa.res = reinterpret_cast<int32_t*>(S.sout) + 8;
     sa.full = reinterpret_cast<int32_t*>(S.sout) + 16;
+    if (spec_m1_on(S)) {
+      sa.q = S.qtok;
+      sa.qstride = VOCAB;
+    }
     sample_rows(sa, s);
     spec_accept_samp(S.dev, S.vtok, S.am_tok, T, S.samp, S.counts, sa.pacc, sa.res, sa.full, s);
   } else {
@@ -587,7 +598,23 @@ void Engine::spec_launch_verify(int T) {
   if (dv_on(S.nd)) lh.seg[0].w = dv_rows(S.nd);
   rfinish(lh);
   rgemv(lh, s);
-  draft_pick(S.dev, S.mlogits, 0, S.nd, dv_map(S.nd), s);
+  if (spec_m1_on(S)) {
+    DraftSampArgs da{};
+    da.s = S.dev;
+    da.logits = S.mlogits;
+    da.mode = 0;
+    da.nv = S.nd;
+    da.map = dv_map(S.nd);
+    da.sp = S.samp;
+    da.counts = S.counts;
+    da.pbits = S.pbits;
+    da.scr = S.scr;
+    da.q = S.qtok;
+    da.qstride = VOCAB;
+    draft_sample(da, s);
+  } else {
+    draft_pick(S.dev, S.mlogits, 0, S.nd, dv_map(S.nd), s);
+  }
   PROF("mtp_lm_draft");
   mtp_chain_arm(S.dev, s);
 }
@@ -610,7 +637,23 @@ void Engine::spec_launch_chain(int) {
   if (dv_on(S.nd)) lh.seg[0].w = dv_rows(S.nd);
   rfinish(lh);
   rgemv(lh, s);
-  draft_pick(S.dev, S.mlogits, 1, S.nd, dv_map(S.nd), s);
+  if (spec_m1_on(S)) {
+    DraftSampArgs da{};
+    da.s = S.dev;
+    da.logits = S.mlogits;
+    da.mode = 1;
+    da.nv = S.nd;
+    da.map = dv_map(S.nd);
+    da.sp = S.samp;
+    da.counts = S.counts;
+    da.pbits = S.pbits;
+    da.scr = S.scr;
+    da.q = S.qtok;
+    da.qstride = VOCAB;
+    draft_sample(da, s);
+  } else {
+    draft_pick(S.dev, S.mlogits, 1, S.nd, dv_map(S.nd), s);
+  }
 }
 
 void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), int arg) {
@@ -717,8 +760,36 @@ void Engine::pf_start(const std::vector<int64_t>& prompt, const SpecOpts& o) {
   fast_set_pdl(o.pdl);
   f.pdl = o.pdl;
   mtp_pf_begin_stats();
+  // ---- S2 (DFlash2) begin: greedy, solo, cold requests that ask for it draft with the DFlash2 block drafter; the prefill then copies the tap rows (df_prefill_tap)
+  S.df = false;
+  df_ptap_ = false;
+  df_ring_hash_ = 0;  // S4 (review F3): a request without DFlash reports no stale ring hash
+  // S3: sampled requests (temperature > 0) draft with DFlash2 too (drafts drawn from q, rejection against q); temperature 0 with penalties stays on MTP;
+  // opt-in (S3 review): DGXI_DF_SAMPLED=1 lets sampled requests draft with DFlash2; default keeps them on MTP (S3 speed gate missed on agent turns)
+  static const bool df_sampled_ok = std::getenv("DGXI_DF_SAMPLED") && std::string(std::getenv("DGXI_DF_SAMPLED")) == "1";
+  const bool df_pen = o.sample && (o.sp.repetition_penalty != 1.f || o.sp.presence_penalty != 0.f || o.sp.frequency_penalty != 0.f);
+  const bool df_samp_req = o.sample && o.sp.temperature > 0.f;
+  // S4: a request restored from the prefix cache (resume > 0) drafts with DFlash when the entry carries the drafter ring (o.df_ring), else MTP
+  if (o.drafter == 1 && (o.resume == 0 || o.df_ring) && !(df_pen && !df_samp_req) && (!df_samp_req || df_sampled_ok)) {
+    // never loads (the drafter is loaded at startup, df_autoload): a missing drafter or a busy owner means MTP. One DFlash sequence per engine (df_owner_slot_).
+    if (!df_) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        std::fprintf(stderr, "dgxi: DFlash2 drafter requested but not loaded; requests use the MTP drafter\n");
+      }
+    } else if (!df_owner_busy()) {
+      S.df = true;
+      df_owner_slot_ = cur_;
+      S.df_k = o.k > 0 ? std::min(o.k, 7) : 3;
+      if (o.resume > 0) df_ring_restore(*o.df_ring);  // S4
+    }
+  }
+  // ---- S2 end
   SpecRun& R = S.run;
   R = SpecRun();
+  S.o.df_ring = nullptr;  // S4: only pf_start reads it
+  R.df_done = S.df ? o.resume : 0;  // S4: a restored ring covers [resume - 2048, resume)
   R.prompt = prompt;
   R.T = T;
   R.CH = CH;
@@ -801,6 +872,7 @@ bool Engine::pf_step_begin() {
 bool Engine::pf_step_layers(int k) {
   SpecRun& R = spec_->run;
   if (!R.in_step) throw std::runtime_error("pf_step_layers: no step in flight");
+  df_ptap_ = spec_->df;  // S2: the tap hook follows the bound slot (another slot's prefill step or a decode round may run between slices)
   return pf_chunk_layers(R.sub, pos_, R.sn, R.sL, k);
 }
 
@@ -809,6 +881,7 @@ bool Engine::pf_step_end() {
   SpecRun& R = S.run;
   if (!R.in_step) throw std::runtime_error("pf_step_end: no step in flight");
   if (R.sL < c_.n_layers) throw std::runtime_error("pf_step_end: layers are missing");
+  df_ptap_ = false;  // S2
   const int T = R.T, c0 = R.c0, n = R.sn;
   const std::vector<int64_t>& prompt = R.prompt;
   std::vector<uint16_t> smp, x2;
@@ -933,6 +1006,30 @@ int32_t Engine::pf_finish() {
   h.mpos = T;
   h.act = 1;
   CUDA_CHECK(cudaMemcpyAsync(S.dev, &h, sizeof h, cudaMemcpyHostToDevice, f.s));
+  if (spec_m1_on(S)) {  // M1: the first draft is drawn from q (the drafter's logits over the draft vocabulary, positions), q kept for the verify
+    std::vector<uint16_t> lgp(S.nd);
+    for (int i = 0; i < S.nd; ++i) lgp[i] = lg[dvo ? dv_ids_[i] : i];
+    CUDA_CHECK(cudaMemcpyAsync(S.mlogits, lgp.data(), (size_t)S.nd * 2, cudaMemcpyHostToDevice, f.s));
+    CUDA_CHECK(cudaMemsetAsync(S.qtok, 0, (size_t)8 * VOCAB * 4, f.s));
+    DraftSampArgs da{};
+    da.s = S.dev;
+    da.logits = S.mlogits;
+    da.mode = 0;
+    da.nv = S.nd;
+    da.map = dv_map(S.nd);
+    da.sp = S.samp;
+    da.counts = S.counts;
+    da.pbits = S.pbits;
+    da.scr = S.scr;
+    da.q = S.qtok;
+    da.qstride = VOCAB;
+    draft_sample(da, f.s);
+    CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
+    CUDA_CHECK(cudaStreamSynchronize(f.s));
+    h.draft[0] = S.host->draft[0];
+    h.conf[0] = S.host->conf[0];
+    h.n_prod = S.host->n_prod;
+  }
   CUDA_CHECK(cudaStreamSynchronize(f.s));
   S.last = h;
   const bool stops = std::find(o.stop.begin(), o.stop.end(), tok0) != o.stop.end();
@@ -946,10 +1043,16 @@ int32_t Engine::pf_finish() {
   R.x4_last.clear();
   R.prompt.clear();
   R.prompt.shrink_to_fit();
+  if (S.df) df_first_draft();  // S2: the first draft comes from the DFlash2 drafter (context step over the prompt taps, one query block)
   return tok0;
 }
 
 void Engine::pf_abort() {
+  df_ptap_ = false;  // S2
+  if (spec_) {
+    spec_->df = false;
+    if (df_owner_slot_ == cur_) df_owner_slot_ = -1;
+  }
   if (ple_) ple_pf_reset();  // PLE offload: the chunks staged ahead are dropped
   if (spec_) spec_->run = SpecRun();
 }
@@ -973,6 +1076,7 @@ std::vector<int32_t> Engine::spec_cycle() {
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   if (S.done) return {};
+  if (S.df) return df_cycle();  // S2 (DFlash2): the whole cycle is dflash_q4m.cpp's
   if (S.fatal) throw std::runtime_error("spec_cycle: a staged-row check failed in an earlier cycle of this sequence; its state is desynchronised (start it again)");
   const SpecOpts& o = S.o;
   const auto t0 = clk::now();
@@ -988,7 +1092,7 @@ std::vector<int32_t> Engine::spec_cycle() {
   const int vb = shortp ? 256 : 0;
   SelLongGuard sel_guard(!shortp);
   try {
-    spec_run_graph(T + (S.sampling ? 32 : 0) + vb, o.graph, &Engine::spec_launch_verify, T);
+    spec_run_graph(T + (S.sampling ? 32 : 0) + vb + (spec_m1_on(S) ? 1024 : 0), o.graph, &Engine::spec_launch_verify, T);
   } catch (...) {
     ple_release_late();  // review 3 (q10 M2): an eager launch that threw after layer 1 left a kernel spinning on the late-staging flag
     throw;
@@ -999,7 +1103,7 @@ std::vector<int32_t> Engine::spec_cycle() {
     ple_early_issue(S.dev, 0, f.s);  // early staging: the state after the verify graph (new pending token, first draft)
   }
   for (int i = 1; i < Kt; ++i) {
-    spec_run_graph(100 + vb, o.graph, &Engine::spec_launch_chain, 0);
+    spec_run_graph(100 + vb + (spec_m1_on(S) ? 1024 : 0), o.graph, &Engine::spec_launch_chain, 0);
     if (ple_) ple_early_issue(S.dev, i, f.s);
   }
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
@@ -1100,6 +1204,7 @@ std::map<std::string, double> Engine::spec_stats() {
   r["rows"] = (double)S.n_rows;
   r["ms_cycles"] = S.ms_cycles;
   r["ms_begin"] = S.ms_begin;
+  r["df"] = S.df ? 1.0 : 0.0;  // S4: the sequence drafts with DFlash2 now
   r["tok_per_cycle"] = S.n_cycles ? (double)S.n_tokens / (double)S.n_cycles : 0.0;
   for (int i = 0; i < 9; ++i) r["hist" + std::to_string(i)] = d.hist[i];
   for (int k = 0; k < 7; ++k) {
@@ -1140,6 +1245,7 @@ void Engine::spec_test_verify(const std::vector<int32_t>& toks, int force_c, boo
   CUDA_CHECK(cudaMemcpy(S.dev, &h, sizeof h, cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemset(S.mx2, 0, (size_t)H4 * 2));  // the drafter state is not under test
   S.sampling = false;
+  S.df = false;  // S2
   if (ple_) {  // PLE offload (the seam's rows are known to the host): staged before the launch
     ple_vr_arm();
     ple_stage_verify(toks.data(), T, ple_ctx_);
@@ -1425,6 +1531,19 @@ void Engine::spec_sampler_draws(const SamplingParams& sp, const uint16_t* row, i
     rr[i] = res[(size_t)i * 8];
     ff[i] = full[(size_t)i * 8 + 1];
   }
+}
+
+void Engine::spec_m1_seam(const SamplingParams& sp, const uint16_t* plog, const uint16_t* qlog, int L, int V, int nd, const int32_t* map, int K, int n_trials,
+                           std::vector<uint64_t>& h1, std::vector<uint64_t>& h2, std::vector<uint64_t>& hc) {
+  spec_alloc();
+  const SampDev d = make_sampdev(sp, V, 0);
+  if (!(sp.temperature > 0.f)) throw std::runtime_error("m1 seam: temperature must be > 0");
+  CUDA_CHECK(cudaDeviceSynchronize());
+  h1.assign(V, 0);
+  h2.assign((size_t)V * V, 0);
+  hc.assign(16, 0);
+  m1_test(reinterpret_cast<const bf16*>(plog), reinterpret_cast<const bf16*>(qlog), L, V, nd, map, K, n_trials, d, reinterpret_cast<unsigned long long*>(h1.data()),
+          reinterpret_cast<unsigned long long*>(h2.data()), reinterpret_cast<unsigned long long*>(hc.data()));
 }
 
 void Engine::spec_accept_seam(const float* p, const int32_t* d, int L, int V, int K, int n_trials, uint64_t seed, std::vector<uint64_t>& h1,

@@ -129,7 +129,11 @@ __global__ void __launch_bounds__(256) rhc_up_mix_kernel(const RHcArgs a) {
         const float xs = __shfl_sync(0xffffffffu, xnv, 8 * s);
         o += __fmul_rn(sg, xs);
       }
-      if (lane == 0) a.bi[(size_t)t * H + h0 + i] = __float2bfloat16_rn(__fdiv_rn(o, (float)S));
+      if (lane == 0) {
+        const bf16 bo = __float2bfloat16_rn(__fdiv_rn(o, (float)S));
+        a.bi[(size_t)t * H + h0 + i] = bo;
+        if (a.bi2) a.bi2[(size_t)t * H + h0 + i] = bo;
+      }
     }
     __syncthreads();
   }

@@ -597,6 +597,7 @@ void Engine::pf_layer(int L, bf16* X, int T, int pos0) {
   const std::string pfx = pre.substr(0, 3);
   if (tap_) tap(pre + "attn_hc.state_in", X, "bf16", {T, H4});
   pf_hc(lw.attn_hc, X, T, true);
+  if (df_ptap_) df_prefill_tap(L, P.bi, T, pos0);  // S2 (DFlash2): the attention-side block input of the tap layers into the drafter's tap ring (null-by-default hook)
   if (tap_) {
     CUDA_CHECK(cudaDeviceSynchronize());
     tap(pre + "attn_hc.xn", P.xn, "bf16", {T, H4});

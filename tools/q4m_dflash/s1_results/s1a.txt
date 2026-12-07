@@ -1,0 +1,32 @@
+drafter + head loaded in 0 s
+S1-a block_input k=3
+  [bench128] 30 rounds: overlap 0.9729 agree 0.9778
+  [chat1] 30 rounds: overlap 0.9736 agree 0.9667
+  [code2] 30 rounds: overlap 0.9694 agree 0.9444
+  [l8k] 30 rounds: overlap 0.9757 agree 0.9889
+  [p0] 13 rounds: overlap 0.9615 agree 1.0000
+  [p1] 30 rounds: overlap 0.9736 agree 1.0000
+  [p2] 30 rounds: overlap 0.9729 agree 0.9111
+  [p3] 30 rounds: overlap 0.9722 agree 0.9556
+  [p4] 30 rounds: overlap 0.9757 agree 1.0000
+  [strata128] 30 rounds: overlap 0.9819 agree 1.0000
+  [strata8k] 30 rounds: overlap 0.9743 agree 0.9889
+S1-a block_input k=7
+  [bench128] 29 rounds: overlap 0.9772 agree 0.9163
+  [chat1] 30 rounds: overlap 0.9676 agree 0.8476
+  [code2] 30 rounds: overlap 0.9601 agree 0.9429
+  [l8k] 30 rounds: overlap 0.9667 agree 0.9714
+  [p0] 17 rounds: overlap 0.9758 agree 0.9328
+  [p1] 30 rounds: overlap 0.9735 agree 0.9667
+  [p2] 30 rounds: overlap 0.9670 agree 0.9619
+  [p3] 30 rounds: overlap 0.9753 agree 0.9524
+  [p4] 30 rounds: overlap 0.9702 agree 0.9286
+  [strata128] 30 rounds: overlap 0.9729 agree 0.9810
+  [strata8k] 30 rounds: overlap 0.9732 agree 0.9333
+## S1-a: CPU reference (fp32) on vLLM's tap rows vs vLLM's drafts (limits: overlap >= 0.98, agreement >= 0.98; final-hidden rr p95 <= 0.02 reported)
+
+| config | rounds | steps | top-16 overlap | greedy draft agreement | whole block equal | hidden rr median / p95 | unary rel err median / p99 | edge rel err median / p99 | gate |
+|---|---|---|---|---|---|---|---|---|---|
+| block_input k=3 | 313 | 939 | 0.9737 | 0.9744 | 0.962 | 2.26e-02 / 3.94e-02 | 3.9e-03 / 2.1e-02 | 9.0e-03 / 4.7e-01 | FAIL |
+| block_input k=7 | 316 | 2212 | 0.9706 | 0.9399 | 0.835 | 2.41e-02 / 4.27e-02 | 4.0e-03 / 2.4e-02 | 2.1e-01 / 6.6e-01 | FAIL |
+

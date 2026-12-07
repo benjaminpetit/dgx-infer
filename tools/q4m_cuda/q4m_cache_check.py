@@ -43,6 +43,11 @@ def check(tag, ok, info=""):
         FAILS.append(tag)
 
 
+def dev_bytes(st):
+    """Device bytes the cache counts: st["bytes"] includes the entries' host memory since review 3 (L6); the tracked allocations are device only."""
+    return st["bytes"] - st.get("entry_host_bytes", 0)
+
+
 def mem_available():
     for line in open("/proc/meminfo"):
         if line.startswith("MemAvailable:"):
@@ -290,8 +295,8 @@ def sec_D(env):
     dt = time.time() - tc
     check("D cancel during a long prefill finishes `cancelled` within 3 s", r["fin"] == "cancelled" and dt < 3.0, f"{r['fin']} after {dt:.2f}s, {ck} checkpoints taken, {time.time() - t0:.0f}s into the prefill")
     st = eng.cache_stats()
-    check("D after the cancel: the cache's byte counters equal the tracked device allocations", st["bytes"] == eng.tracked_cache_bytes() and st["bytes"] <= st["budget"],
-          f"bytes={st['bytes']} tracked={eng.tracked_cache_bytes()} entries={st['entries']} {[e['rows'] for e in st['list']]}")
+    check("D after the cancel: the cache's byte counters equal the tracked device allocations", dev_bytes(st) == eng.tracked_cache_bytes() and st["bytes"] <= st["budget"],
+          f"bytes={st['bytes']} host={st.get('entry_host_bytes')} tracked={eng.tracked_cache_bytes()} entries={st['entries']} {[e['rows'] for e in st['list']]}")
     c.advance(r1["toks"], 1100)
     a2 = c.prompt()
     equal_cold(env, f"D conversation A's next turn after the cancelled prefill hits and == cold (P={len(a2)})", a2, 48, expect_boundary(len(a1)))
@@ -310,7 +315,7 @@ def sec_D(env):
     env.wait(s1)
     check("D a request cancelled while queued finishes `cancelled`", r2["fin"] == "cancelled", r2["fin"])
     st = eng.cache_stats()
-    check("D counters still consistent", st["bytes"] == eng.tracked_cache_bytes() and eng.depth() == 0, f"bytes={st['bytes']} tracked={eng.tracked_cache_bytes()}")
+    check("D counters still consistent", dev_bytes(st) == eng.tracked_cache_bytes() and eng.depth() == 0, f"bytes={st['bytes']} tracked={eng.tracked_cache_bytes()}")
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ E
@@ -387,7 +392,7 @@ def sec_E(env, n_req=300, budget_gib=3.0):
         st = eng.cache_stats()
         maxb = max(maxb, st["bytes"])
         tr = eng.tracked_cache_bytes()
-        if st["bytes"] > budget or tr != st["bytes"]:
+        if st["bytes"] > budget or tr != dev_bytes(st):
             over.append((i, st["bytes"], tr))
         if i % 25 == 24:
             print(f"E {i + 1} requests, {time.time() - t0:.0f}s: entries {st['entries']} bytes {st['bytes'] / 2**20:.0f} MB (max {maxb / 2**20:.0f}) budget {budget / 2**20:.0f} MB "

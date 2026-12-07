@@ -419,6 +419,10 @@ void Engine::spec_launch_verify_b(int) {
       sa.pacc = S.sout;
       sa.res = reinterpret_cast<int32_t*>(S.sout) + 8;
       sa.full = reinterpret_cast<int32_t*>(S.sout) + 16;
+      if (P.m1[i]) {  // M1: this sequence's draft was drawn from q (its slot's block)
+        sa.q = S.qtokB + (size_t)sl * 8 * VOCAB;
+        sa.qstride = VOCAB;
+      }
       sample_rows(sa, s);
       spec_accept_samp(S.devB + sl, S.vtok + r0, S.am_tok + r0, T, sa.sp, S.countsB + (size_t)sl * VOCAB, sa.pacc, sa.res, sa.full, s);
     } else {
@@ -490,7 +494,24 @@ void Engine::spec_launch_verify_b(int) {
   rfinish(lh);
   rgemv(lh, s);
   for (int i = 0; i < P.n; ++i) {
-    draft_pick(S.devB + P.slot[i], S.mlogitsB + (size_t)i * VOCAB, 0, P.nd, dv_map(P.nd), s);
+    if (P.m1[i]) {  // M1: the draft is drawn from q at the request's sampling parameters
+      const int sl = P.slot[i];
+      DraftSampArgs da{};
+      da.s = S.devB + sl;
+      da.logits = S.mlogitsB + (size_t)i * VOCAB;
+      da.mode = 0;
+      da.nv = P.nd;
+      da.map = dv_map(P.nd);
+      da.sp = S.sampB + sl;
+      da.counts = S.countsB + (size_t)sl * VOCAB;
+      da.pbits = S.pbitsB + (size_t)sl * (VOCAB / 32 + 2);
+      da.scr = S.scr;
+      da.q = S.qtokB + (size_t)sl * 8 * VOCAB;
+      da.qstride = VOCAB;
+      draft_sample(da, s);
+    } else {
+      draft_pick(S.devB + P.slot[i], S.mlogitsB + (size_t)i * VOCAB, 0, P.nd, dv_map(P.nd), s);
+    }
     mtp_chain_arm(S.devB + P.slot[i], s);
   }
 }
@@ -531,6 +552,15 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   if (n < 1 || n > kMaxSlots || n * 2 > TMAX) throw std::runtime_error("spec_cycle_batch: 1 to 4 slots");
   if (slots_.empty()) throw std::runtime_error("spec_cycle_batch: slots_init was not called");
   slot_park();
+  // S2: a batched cycle is MTP (K = 1) and leaves the DFlash drafter state behind: the sequences of these slots give up DFlash for the rest of their request
+  for (int sl : slots)
+    if (sl >= 0 && sl < n_slots_) {
+      // S3: a sampled DFlash sequence drew its pending draft from q (the walk's); from here on its drafts come from MTP, and they must keep being drawn from q and
+      // verified against it (point-mass verification of a q-drawn draft is not exact), so the sequence switches M1 on for the rest of its request
+      if (slots_[sl].x->df && slots_[sl].x->sampling && slots_[sl].x->o.sp.temperature > 0.f) slots_[sl].x->o.q_draft = true;
+      slots_[sl].x->df = false;
+      if (df_owner_slot_ == sl) df_owner_slot_ = -1;
+    }
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   const auto t0 = clk::now();
@@ -539,7 +569,7 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   std::sort(order.begin(), order.end(), [&](int a, int b) { return slots[a] < slots[b]; });
   BPlan P;
   P.n = n;
-  int mask = 0, smask = 0;
+  int mask = 0, smask = 0, m1mask = 0;
   for (int k = 0; k < n; ++k) {
     const int sl = slots[order[k]];
     if (sl < 0 || sl >= n_slots_ || (mask >> sl & 1)) throw std::runtime_error("spec_cycle_batch: bad or repeated slot");
@@ -558,16 +588,18 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
     P.row0[k] = 2 * k;
     P.T[k] = 2;
     P.samp[k] = x.sampling;
+    P.m1[k] = spec_m1_on(x);
     P.row_group[2 * k] = P.row_group[2 * k + 1] = k;
     mask |= 1 << sl;
     if (x.sampling) smask |= 1 << sl;
+    if (P.m1[k]) m1mask |= 1 << sl;
   }
   P.rows = 2 * n;
   bplan_ = P;
   // Q9b: every sequence below 64K rows: the graph without the long-select kernels (no-ops for such rows)
   bool shortp = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB;
   for (int k = 0; k < n; ++k) shortp = shortp && slots_[P.slot[k]].x->last.pos + 24 < 65536;
-  const int key = mask | (smask << 4) | (shortp ? 256 : 0);
+  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10);
   SelLongGuard sel_guard(!shortp);
   if (bg_pdl_ != f.pdl || bg_fp8_ != kv_fp8_ || bg_nd_ != P.nd) {
     for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);
@@ -696,21 +728,23 @@ void Engine::batch_warm(int nd) {
       if (__builtin_popcount(mask) < 2) continue;
       BPlan P;
       P.nd = nd;
-      int k = 0, smask = 0;
+      int k = 0, smask = 0, m1mask = 0;
       for (int sl = 0; sl < n_slots_; ++sl) {
         if (!(mask >> sl & 1)) continue;
         P.slot[k] = sl;
         P.row0[k] = 2 * k;
         P.T[k] = 2;
         P.samp[k] = smp != 0;
+        P.m1[k] = smp != 0 && q_draft_default();  // M1 variant of the default (a request that opts out captures its graph lazily)
         P.row_group[2 * k] = P.row_group[2 * k + 1] = k;
         if (smp) smask |= 1 << sl;
+        if (P.m1[k]) m1mask |= 1 << sl;
         ++k;
       }
       P.n = k;
       P.rows = 2 * k;
       bplan_ = P;
-      const int key = mask | (smask << 4) | (variant ? 256 : 0);
+      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10);
       if (bgraphs_.count(key)) continue;
       cudaGraph_t g;
       CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));

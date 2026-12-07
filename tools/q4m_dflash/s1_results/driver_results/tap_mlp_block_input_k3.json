@@ -1,0 +1,321 @@
+{
+ "label": "tap_mlp_block_input_k3",
+ "n": 256,
+ "rows": [
+  {
+   "prompt_tokens": 168,
+   "completion_tokens": 179,
+   "finish_reason": "stop",
+   "wall_s": 4.309713328984799,
+   "text_sha": "e4efb5e123cf7389",
+   "text_head": "The user wants a two-sentence summary of a text that is essentially a random assortment of common English words with no coherent meaning. I should point that out and summarize accordingly.\n\nI should be honest: the text is a jumble of function words with no discernible content. Summarize in two sente",
+   "name": "strata128",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 86.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 93.0,
+    "num_draft_tokens": 258.0,
+    "num_verified_tokens_per_pos": 258.0,
+    "num_verified_tokens": 258.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 53.0,
+     "1": 29.0,
+     "2": 11.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 169,
+   "completion_tokens": 65,
+   "finish_reason": "stop",
+   "wall_s": 1.8625188620062545,
+   "text_sha": "fec3f0213fc57d6d",
+   "text_head": "The text provided is a random assortment of common English words\u2014such as \"the,\" \"that,\" \"have,\" \"would,\" \"their,\" and \"about\"\u2014with no discernible structure, meaning, or coherent message. It appears to be a collection of frequently used words arranged without any logical or grammatical order.",
+   "name": "bench128",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 35.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 31.0,
+    "num_draft_tokens": 105.0,
+    "num_verified_tokens_per_pos": 105.0,
+    "num_verified_tokens": 105.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 20.0,
+     "1": 8.0,
+     "2": 3.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 43,
+   "completion_tokens": 256,
+   "finish_reason": "length",
+   "wall_s": 6.691863472980913,
+   "text_sha": "4a8b5c24f479a10e",
+   "text_head": "# How Photosynthesis Works \ud83c\udf31\n\nImagine a leaf as a tiny food factory! Here's how it runs:\n\n**The ingredients:**\n- **Sunlight** \u2014 the energy source (think of it as the factory's power supply)\n- **Water** \u2014 pulled up from the roots through the stem\n- **Carbon dioxide** \u2014 absorbed from the air through t",
+   "name": "chat1",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 131.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 125.0,
+    "num_draft_tokens": 393.0,
+    "num_verified_tokens_per_pos": 393.0,
+    "num_verified_tokens": 393.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 78.0,
+     "1": 34.0,
+     "2": 13.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 46,
+   "completion_tokens": 256,
+   "finish_reason": "length",
+   "wall_s": 6.1122406420181505,
+   "text_sha": "b057668235792aae",
+   "text_head": "```rust\n/// Parses a single CSV line into a vector of fields.\n///\n/// Handles:\n/// - Comma-separated fields\n/// - Quoted fields (enclosed in double quotes)\n/// - Escaped quotes within quoted fields (doubled `\"\"`)\n/// - Commas inside quoted fields\n/// - Newlines inside quoted fields (if present in th",
+   "name": "code2",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 125.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 130.0,
+    "num_draft_tokens": 375.0,
+    "num_verified_tokens_per_pos": 375.0,
+    "num_verified_tokens": 375.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 67.0,
+     "1": 37.0,
+     "2": 26.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 8040,
+   "completion_tokens": 143,
+   "finish_reason": "stop",
+   "wall_s": 5.6122760029975325,
+   "text_sha": "6bfdd14d8c2cbea4",
+   "text_head": "The text is just a long string of random common English words \u2014 no coherent content. I should summarize it in two sentences, noting that it's meaningless filler.\n\nThe user asks to summarize in two sentences. I should point out there's no meaningful content.This text contains no meaningful content \u2014 ",
+   "name": "strata8k",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 72.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 71.0,
+    "num_draft_tokens": 216.0,
+    "num_verified_tokens_per_pos": 216.0,
+    "num_verified_tokens": 216.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 40.0,
+     "1": 20.0,
+     "2": 11.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 8000,
+   "completion_tokens": 182,
+   "finish_reason": "stop",
+   "wall_s": 5.792962937994162,
+   "text_sha": "9db078dc94400f3a",
+   "text_head": "The first module in the listing is `bisect.py`. It is used for **binary search** and **sorted list insertion** operations.\n\nSpecifically, it provides:\n\n- `bisect_left()` / `bisect_right()` \u2014 find the index where an item should be inserted in a sorted list to keep it sorted (left or right of any exis",
+   "name": "l8k",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 84.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 97.0,
+    "num_draft_tokens": 252.0,
+    "num_verified_tokens_per_pos": 252.0,
+    "num_verified_tokens": 252.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 53.0,
+     "1": 29.0,
+     "2": 15.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 23,
+   "completion_tokens": 42,
+   "finish_reason": "stop",
+   "wall_s": 0.7410507290042005,
+   "text_sha": "54aa88277e219431",
+   "text_head": "The user just said \"Hello\". I should respond warmly and briefly, and invite them to share what they'd like to talk about or need help with.Hello! How can I help you today?",
+   "name": "p0",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 13.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 28.0,
+    "num_draft_tokens": 39.0,
+    "num_verified_tokens_per_pos": 39.0,
+    "num_verified_tokens": 39.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 10.0,
+     "1": 9.0,
+     "2": 9.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 75,
+   "completion_tokens": 256,
+   "finish_reason": "length",
+   "wall_s": 4.995915784995304,
+   "text_sha": "7a54214979f510d7",
+   "text_head": "```python\ndef merge_intervals(intervals):\n    \"\"\"Merge overlapping intervals.\n\n    Args:\n        intervals: list of [start, end] pairs.\n\n    Returns:\n        List of merged [start, end] pairs sorted by start.\n    \"\"\"\n    if not intervals:\n        return []\n\n    sorted_intervals = sorted(intervals, k",
+   "name": "p1",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 99.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 157.0,
+    "num_draft_tokens": 297.0,
+    "num_verified_tokens_per_pos": 297.0,
+    "num_verified_tokens": 297.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 69.0,
+     "1": 54.0,
+     "2": 34.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 272,
+   "completion_tokens": 256,
+   "finish_reason": "length",
+   "wall_s": 6.501445544010494,
+   "text_sha": "89fae3a8b933a117",
+   "text_head": "The user wants: translate and summarize this paragraph into one sentence, then explain the difficult words in Chinese.\n\nThe paragraph is in French, then there's a Chinese translation already partially. The task: \"Traduisez et r\u00e9sumez ce paragraphe en une seule phrase\" \u2014 translate and summarize into ",
+   "name": "p2",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 130.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 126.0,
+    "num_draft_tokens": 390.0,
+    "num_verified_tokens_per_pos": 390.0,
+    "num_verified_tokens": 390.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 72.0,
+     "1": 39.0,
+     "2": 15.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 1499,
+   "completion_tokens": 167,
+   "finish_reason": "stop",
+   "wall_s": 4.49342507898109,
+   "text_sha": "e77cd3a5063666ae",
+   "text_head": "The user wants a two-sentence summary. The text is a collection of disconnected, aphoristic vignettes about small-town life, work, craft, and observation \u2014 with heavy repetition across paragraphs.\n\nSummary in two sentences.The text is a collection of loosely connected, aphoristic vignettes\u2014many of t",
+   "name": "p3",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 80.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 86.0,
+    "num_draft_tokens": 240.0,
+    "num_verified_tokens_per_pos": 240.0,
+    "num_verified_tokens": 240.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 49.0,
+     "1": 28.0,
+     "2": 9.0
+    }
+   }
+  },
+  {
+   "prompt_tokens": 4500,
+   "completion_tokens": 198,
+   "finish_reason": "stop",
+   "wall_s": 6.02191485997173,
+   "text_sha": "7b24954babbd8ad0",
+   "text_head": "The text is a collection of 31 paragraphs, each containing six sentences drawn from a fixed pool of ~30 distinct sentences, cyclically rotated. The summary should note this: it's a set of near-identical paragraphs made of the same short standalone vignettes/aphorisms about small-town life, work, wea",
+   "name": "p4",
+   "metrics": {
+    "num_draft_tokens_created": 0.0,
+    "num_drafts": 101.0,
+    "num_verified_tokens_per_pos_created": 0.0,
+    "num_verified_tokens_created": 0.0,
+    "num_drafts_created": 0.0,
+    "num_accepted_tokens": 96.0,
+    "num_draft_tokens": 303.0,
+    "num_verified_tokens_per_pos": 303.0,
+    "num_verified_tokens": 303.0,
+    "num_accepted_tokens_per_pos_created": 0.0,
+    "num_accepted_tokens_created": 0.0,
+    "per_pos": {
+     "0": 58.0,
+     "1": 26.0,
+     "2": 12.0
+    }
+   }
+  }
+ ],
+ "metrics_total": {
+  "per_pos": {
+   "0": 589.0,
+   "1": 321.0,
+   "2": 161.0
+  },
+  "num_drafts": 988.0,
+  "num_drafts_created": 1796577507.2149448,
+  "num_draft_tokens": 2964.0,
+  "num_draft_tokens_created": 1796577507.214968,
+  "num_accepted_tokens": 1071.0,
+  "num_accepted_tokens_created": 1796577507.2149835,
+  "num_verified_tokens": 2964.0,
+  "num_verified_tokens_created": 1796577507.2149954,
+  "num_accepted_tokens_per_pos_created": 5389732521.645086,
+  "num_verified_tokens_per_pos": 2964.0,
+  "num_verified_tokens_per_pos_created": 5389732521.645133
+ }
+}

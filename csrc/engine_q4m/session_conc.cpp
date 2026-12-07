@@ -292,6 +292,7 @@ void Runner::start_act(Act& a) {
   const int T = a.T;
   a.cache_on = r.use_cache && budget_.load() >= e_.snap_light_bytes();
   int resume = 0;
+  const CacheEntry* rent = nullptr;  // S4: the restored entry (its drafter ring seeds a DFlash request); re-checked just before pf_start (F1: encode_images runs decode rounds that may evict it)
   if (a.cache_on) {
     std::vector<const CacheEntry*> skip;  // review 2 (H1 / C2): candidates that cannot be used now and could not be dropped: the next shorter one is tried
     for (;;) {
@@ -316,6 +317,7 @@ void Runner::start_act(Act& a) {
       pin_ = nullptr;
       if (ok_restore) {
         resume = cand->n;
+        rent = cand;
         claim_hi_ = resume;
         ++cand->hits;
         touch(*cand);
@@ -401,7 +403,13 @@ void Runner::start_act(Act& a) {
   std::vector<int64_t> prompt(r.prompt.size());
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = vis_true_id(r.prompt[i]);  // phase V: the engine reads the token ids (identity for text)
   if (!r.images.empty()) encode_images(a, resume, o);
+  // S4 (review F1): the ring pointer is taken now, after encode_images' decode rounds (cache entries may have been dropped meanwhile); nothing adds entries between here and pf_start
+  o.df_ring = nullptr;
+  if (rent)
+    for (auto& c : cache_)
+      if (c.get() == rent && c->snap.has_df) o.df_ring = &c->snap.df;
   e_.pf_start(prompt, o);
+  a.drafter = e_.df_active() ? 1 : 0;  // S4: which drafter this request runs with (a restored request without a ring in its entry, a sampled one, a second owner: MTP)
 }
 
 // Phase V: runs the vision tower for the images that have a row at or after the restore point (the others only contribute their positions), in steps of
@@ -479,6 +487,8 @@ void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
         auto it = st.find(k);
         return it == st.end() ? 0.0 : it->second;
       };
+      s.stats_.drafter = a.drafter;  // S4
+      s.stats_.drafter_end = (int)g("df");
       s.stats_.cycles = (int)g("cycles");
       s.stats_.emitted = (int)g("tokens");
       for (int i = 0; i < 9; ++i) s.stats_.hist[i] = (int)g("hist" + std::to_string(i));
@@ -587,6 +597,7 @@ bool Runner::prefill_chunk(Act& a) {
       std::lock_guard<std::mutex> lk(s.mu_);
       s.stats_.has_digest = true;
       std::memcpy(s.stats_.digest, d.digest, sizeof d.digest);
+      s.stats_.df_ring_hash = e_.df_ring_hash();  // S4
     }
     {
       std::lock_guard<std::mutex> lk(s.mu_);
