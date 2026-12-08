@@ -239,6 +239,8 @@ class Engine {
   // M1 seam: the production draft_sample / sample_rows / accept kernels on synthetic rows (p logits [L][V], q logits [L][nd] bf16 bits, optional position -> token map)
   void spec_m1_seam(const SamplingParams& sp, const uint16_t* plog, const uint16_t* qlog, int L, int V, int nd, const int32_t* map, int K, int n_trials,
                     std::vector<uint64_t>& h1, std::vector<uint64_t>& h2, std::vector<uint64_t>& hc);
+  void pld_mtp_seam(const float* p, const float* q, const int32_t* dM, const int32_t* dP, const int32_t* mP, const int32_t* nM, int L, int V, int rule, int n_trials, uint64_t seed,
+                    std::vector<uint64_t>& h1, std::vector<uint64_t>& h2, std::vector<uint64_t>& h23, std::vector<uint64_t>& hfirst, std::vector<uint64_t>& hsrc);  // PLD2
   void spec_accept_seam(const float* p, const int32_t* d, int L, int V, int K, int n_trials, uint64_t seed, std::vector<uint64_t>& h1, std::vector<uint64_t>& h2,
                         std::vector<uint64_t>& hc);
 
@@ -606,6 +608,12 @@ class Engine {
   // df_adapt_kq: the query width kq of a request with these options (0 = not adaptive). df_force_t: warm-up / test seam, pins the verify width T of adaptive cycles (0 = policy).
   static int df_adapt_kq(const SpecOpts& o);
   void df_force_t(int T) { df_force_T_.store(T, std::memory_order_relaxed); }
+  // PLD1 (greedy prompt-lookup drafting, DGXI_PLD=1, pld_live.hpp): warm-up / test seam df_pld_force(m, noq): the next DFlash cycles are PLD cycles with m (1..7) junk drafts
+  // (noq: the graph without the query pass), 0 = off. Counters of the bound request in spec_stats: pld_cyc, pld_acc, pld_full, pld_zero, pld_flush.
+  void df_pld_force(int m, bool noq) { df_pld_force_.store(m > 0 ? ((std::min(m, 7) & 15) | (noq ? 16 : 0)) : 0, std::memory_order_relaxed); }
+  // PLD2 (DGXI_PLD_MTP=1): warm-up / test seam spec_pld_force(m): the next solo MTP cycle(s) are PLD cycles with m (1..7) junk drafts (pending token), 0 = off.
+  void spec_pld_force(int m) { spec_pld_force_.store(m > 0 ? std::min(m, 7) : 0, std::memory_order_relaxed); }
+  void pld_release();  // PLD1: frees the prompt-lookup state of the bound request (called when the request ends)
   std::vector<DfRound> df_dump_take();
   std::map<std::string, double> df_info();
   // S4 (prefix cache + DFlash): bytes of the drafter ring a snapshot of the bound slot carries now (0: the bound sequence does not use DFlash); the ring of the bound
@@ -635,6 +643,10 @@ class Engine {
   uint64_t df_window_hash(int T);
   uint64_t df_ring_hash_ = 0;
   std::atomic<int> df_force_T_{0};  // A2 seam (written by Python, read by the Runner thread)
+  std::atomic<int> spec_pld_force_{0};  // PLD2 seam
+  std::atomic<int> df_pld_force_{0};  // PLD1 seam: m | 16 * noq (0 = off)
+  void df_launch_query(int k);        // PLD1: the query pass as a graph of its own (after a PLD cycle that skipped it)
+  void df_query_flush();              // PLD1: runs it, one sync, T_next from its scores
   void df_prefill_tap(int L, const bf16* bi, int T, int pos0);
 };
 

@@ -5,10 +5,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/screen_head.hpp"  // SH2
@@ -24,10 +26,24 @@ namespace {
 using clk = std::chrono::steady_clock;
 double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
 
-// auto-K cost model (ms), measured on the box: cycle(K) = kCycBase + lm + K * (kRowMs + kChainMs + lm), lm = one drafter lm_head over the draft vocabulary.
-// Speed hunt recalibration after the Q10 row kernels (docs/qwen4_results.md "Speed hunt": 23.8 / 28.4 / 32.8 ms at K = 1 / 2 / 3, 128 context, 65536-row draft
-// vocabulary; 25.1 / 30.4 / 35.5 at 8K). The Q5 constants (18.5 + K * (3.6 + 0.8 + lm)) overstated a row by 1 ms and kept auto-K at K = 1 where K = 2 is faster.
-constexpr double kCycBase = 18.2, kRowMs = 2.6, kChainMs = 0.8;
+// auto-K cost model (ms): cycle(K) = base + lm + K * (row + chain + lm), lm = one drafter lm_head over the draft vocabulary (4.35 ms * nd / VOCAB), row = one more
+// verify row, chain = one more chain step (without its lm_head), base = the rest of a K = 0 cycle (a cycle that verifies only the pending token), samp = what a
+// sampled cycle pays on top (sampler of the verify rows and of the drafts); prior = conditional acceptance priors of the first five draft positions (weight kW
+// cycles). kAutoKNew = the recalibration of docs/qwen4_mtp_k.md (MTP weights 1207, after K1 / K2 / SH2: fixed-K cycle times 21.0 / 24.8 / 28.4 / 31.5 / 35.0 ms at
+// K = 1..5, 128 context, 4 more ms per K at 32K; sampled +0.2 ms). The priors are deliberately NOT the measured acceptance of the new MTP (about .75 / .68 / .64 /
+// .7 / .63): priors at the measured level made the policy try K = 3 on prompts where it loses 3 - 7 %, a conservative deep prior keeps K = 2, the measured
+// optimum on average. kAutoKOld = the Q5 / speed-hunt constants (18.2 / 2.6 / 0.8); DGXI_AUTOK_CONSTS=old selects them for A/B runs (read once per cycle).
+// Auto-K never changes what is generated, only how many drafts a cycle verifies.
+struct AutoKModel {
+  double base, row, chain, samp;
+  double prior[5];
+};
+constexpr AutoKModel kAutoKOld = {18.2, 2.6, 0.8, 0.0, {0.82, 0.55, 0.45, 0.40, 0.40}};
+constexpr AutoKModel kAutoKNew = {17.6, 2.3, 0.83, 0.2, {0.82, 0.55, 0.45, 0.40, 0.40}};
+const AutoKModel& autok_model() {
+  const char* e = std::getenv("DGXI_AUTOK_CONSTS");
+  return (e && std::string(e) == "old") ? kAutoKOld : kAutoKNew;
+}
 
 // per-stage GPU timing (spec_profile): eager launches with an event after each stage; off in normal runs
 bool g_prof = false;
@@ -146,7 +162,7 @@ void Engine::spec_alloc() {
   CUDA_CHECK(cudaMemset(S.mb.n_u, 0, 16));
   CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.host), sizeof(SpecDev), cudaHostAllocDefault));
   CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.hostB), sizeof(SpecDev) * kMaxSlots, cudaHostAllocDefault));
-  CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.pcfg), 16, cudaHostAllocDefault));
+  CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&S.pcfg), 16 + 32,  /* PLD2: + 8 int32 pinned drafts (S.pcfg + 4) */ cudaHostAllocDefault));
   for (int L = 0; L < c_.n_layers; ++L)
     if (!w_.layers[L].is_attn) S.S2[L] = DeviceBuffer::alloc((size_t)GDN_NV * 128 * 128 * 4);
   S.mck = DeviceBuffer::alloc((size_t)(cfg_.max_seq / IDX_G + 1) * IDX_D * 2);
@@ -766,6 +782,8 @@ void Engine::pf_start(const std::vector<int64_t>& prompt, const SpecOpts& o) {
   mtp_pf_begin_stats();
   // ---- S2 (DFlash2) begin: greedy, solo, cold requests that ask for it draft with the DFlash2 block drafter; the prefill then copies the tap rows (df_prefill_tap)
   S.df = false;
+  S.pld.reset();  // PLD1
+  S.pld_noq = false;
   df_ptap_ = false;
   df_ring_hash_ = 0;  // S4 (review F3): a request without DFlash reports no stale ring hash
   // S3: sampled requests (temperature > 0) draft with DFlash2 too (drafts drawn from q, rejection against q); temperature 0 with penalties stays on MTP;
@@ -1042,6 +1060,10 @@ int32_t Engine::pf_finish() {
   S.T_next = 2;
   S.ms_begin = ms_since(R.t0);
   if (ple_) ple_pf_reset();  // PLE offload
+  S.pld_noq = false;
+  S.pst = PldMtpSt();  // PLD2
+  if (S.df && !S.sampling && pld_cfg().on) S.pld = std::make_unique<PldLive>(prompt, tok0);  // PLD1: the index is built from the request's prompt tokens (a restored request too)
+  else if (!S.df && pld_cfg().mtp && !spec_m1_on(S)) S.pld = std::make_unique<PldLive>(prompt, tok0);  // PLD2: an MTP request without M1 (sampled, greedy-with-penalties, --drafter mtp)
   R.started = false;
   R.hid_last.clear();
   R.x4_last.clear();
@@ -1055,6 +1077,8 @@ void Engine::pf_abort() {
   df_ptap_ = false;  // S2
   if (spec_) {
     spec_->df = false;
+    spec_->pld.reset();  // PLD1
+    spec_->pld_noq = false;
     if (df_owner_slot_ == cur_) df_owner_slot_ = -1;
   }
   if (ple_) ple_pf_reset();  // PLE offload: the chunks staged ahead are dropped
@@ -1086,7 +1110,32 @@ std::vector<int32_t> Engine::spec_cycle() {
   const auto t0 = clk::now();
   if (S.last.pos + 10 > live_cap()) throw std::runtime_error("spec_cycle: no room left in the sequence");
   const int Kt = std::max(1, std::min(S.K_next, 7));
-  const int T = std::max(2, std::min(S.T_next, 8));
+  // ---- PLD2 (DGXI_PLD_MTP=1; plan docs/qwen4_pld2_plan.md): the lookup of PLD1 runs here, after the previous cycle's sync (no new sync). On a hit its m drafts replace the MTP drafts of this
+  // cycle (one stream-ordered pinned H2D copy) and the existing MTP verify graph runs at T = 1 + m. With M1 off the MTP drafts are argmax (deterministic) and the sampled verify applies the
+  // one-hot rule to every row, so a PLD row is verified exactly like an MTP row. M1-on sequences never run PLD (their verify needs a q row per draft).
+  int pm = 0;
+  int32_t pd[8] = {0};
+  if (!spec_m1_on(S)) {
+    const PldCfg& pc = pld_cfg();
+    const int pf = spec_pld_force_.exchange(0, std::memory_order_relaxed);  // warm-up seam (one shot)
+    if (pf > 0) {
+      pm = std::min(pf, 7);
+      for (int i = 0; i < pm; ++i) pd[i] = S.last.tok;  // junk drafts: the target verifies
+    } else if (pc.mtp && S.pld) {
+      PldCfg pcm = pc;
+      pcm.minlen = pc.mtp_minlen;
+      int Lh = 0;
+      pm = S.pld->plan(pcm, pd, &Lh);
+      if (pm > 0 && Lh < 12) pm = std::min(pm, pc.mtp_lowm);
+      pm = std::min(pm, std::max(0, S.last.max_new - S.last.gen - 1));  // drafts beyond the tokens still to be emitted can only be cut off
+    }
+  }
+  const int T = pm > 0 ? 1 + pm : std::max(2, std::min(S.T_next, 8));
+  const SpecDev before = S.last;
+  if (pm > 0) {
+    std::memcpy(S.pcfg + 4, pd, (size_t)pm * 4);
+    CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(S.dev) + offsetof(SpecDev, draft), S.pcfg + 4, (size_t)pm * 4, cudaMemcpyHostToDevice, f.s));
+  }
   const float tau = o.tau > 0 ? o.tau : 0.f;
   std::memcpy(S.pcfg, &tau, 4);
   CUDA_CHECK(cudaMemcpyAsync(&S.dev->conf_tau, S.pcfg, 4, cudaMemcpyHostToDevice, f.s));
@@ -1103,7 +1152,9 @@ std::vector<int32_t> Engine::spec_cycle() {
     throw;
   }
   if (ple_) {
-    ple_spec_stage(S.last, T);  // this cycle's rows; the PLE kernel of layer 1 waits for them only if they are not there yet
+    SpecDev lastp = S.last;  // PLD2: the rows of this cycle are staged from the drafts it really consumes
+    if (pm > 0) std::memcpy(lastp.draft, pd, (size_t)pm * 4);
+    ple_spec_stage(lastp, T);  // this cycle's rows; the PLE kernel of layer 1 waits for them only if they are not there yet
     ple_verify_post_launch(T);
     ple_early_issue(S.dev, 0, f.s);  // early staging: the state after the verify graph (new pending token, first draft)
   }
@@ -1133,22 +1184,37 @@ std::vector<int32_t> Engine::spec_cycle() {
   S.n_tokens += (int64_t)out.size();
   S.n_rows += T;
   S.ms_cycles += ms_since(t0);
+  if (S.pld) S.pld->commit(out.data(), (int)out.size(), pm);  // PLD2: the history sees the tokens of every cycle type
+  // PLD2: auto-K must not learn from PLD cycles. Their reached / accepted row counts (device counters, cumulative) go to the offsets, which the estimate below subtracts; a PLD cycle
+  // leaves K_next unchanged (the hysteresis sees MTP cycles only).
+  if (pm > 0) {
+    for (int i = 0; i < 8; ++i) {
+      S.pst.off_acc[i] += d.acc_pos[i] - before.acc_pos[i];
+      S.pst.off_try[i] += d.try_pos[i] - before.try_pos[i];
+    }
+  } else {
+    S.pst.mtp_cyc += 1;
+    S.pst.kh[Kt] += 1;
+  }
   // next cycle: drafts that exist (n_prod) limited by the target K, then the prefix-confidence gate
   if (o.k > 0) {
     S.K_next = o.k;
+  } else if (pm > 0) {
+    // PLD cycle: K_next stays
   } else {  // auto-K: maximise E[tokens](K) / cycle_ms(K) with the measured conditional acceptance per draft position (priors from the Q5 measurements)
-    static const double kPrior[7] = {0.82, 0.55, 0.45, 0.40, 0.40, 0.40, 0.40};
+    const AutoKModel& am = autok_model();
     const double kW = 6.0;
     const double lm = 4.35 * (double)S.nd / (double)VOCAB;  // one drafter lm_head over the draft vocabulary (ms)
-    const double step = kRowMs + kChainMs + lm;             // one more draft: verify row + chain step
+    const double step = am.row + am.chain + lm;             // one more draft: verify row + chain step
+    const double base = am.base + (S.sampling ? am.samp : 0.0);
     double best = -1, prod = 1.0, e = 1.0;
     int bk = 1;
     double sc[8] = {0};
     for (int k = 1; k <= 5; ++k) {
-      const double al = (d.acc_pos[k - 1] + kW * kPrior[k - 1]) / (d.try_pos[k - 1] + kW);
+      const double al = (d.acc_pos[k - 1] - S.pst.off_acc[k - 1] + kW * am.prior[k - 1]) / (d.try_pos[k - 1] - S.pst.off_try[k - 1] + kW);
       prod *= al;
       e += prod;
-      sc[k] = e / (kCycBase + lm + (double)k * step);
+      sc[k] = e / (base + lm + (double)k * step);
       if (sc[k] > best) {
         best = sc[k];
         bk = k;
@@ -1199,6 +1265,13 @@ std::vector<int32_t> Engine::spec_generate(const std::vector<int64_t>& prompt, c
   return out;
 }
 
+void Engine::pld_release() {
+  if (spec_) {
+    spec_->pld.reset();
+    spec_->pld_noq = false;
+  }
+}
+
 std::map<std::string, double> Engine::spec_stats() {
   std::map<std::string, double> r;
   if (!spec_) return r;
@@ -1210,6 +1283,16 @@ std::map<std::string, double> Engine::spec_stats() {
   r["ms_cycles"] = S.ms_cycles;
   r["ms_begin"] = S.ms_begin;
   r["df"] = S.df ? 1.0 : 0.0;  // S4: the sequence drafts with DFlash2 now
+  if (S.pld) {  // PLD1: counters of the bound request
+    r["pld_cyc"] = (double)S.pld->cyc();
+    r["pld_acc"] = (double)S.pld->acc();
+    r["pld_full"] = (double)S.pld->full();
+    r["pld_zero"] = (double)S.pld->zero();
+    r["pld_flush"] = (double)S.pld->flush();
+    r["pld_trans"] = (double)S.pld->trans();
+  }
+  r["mtp_cyc"] = (double)S.pst.mtp_cyc;  // PLD2: MTP cycles (no PLD) and their K histogram
+  for (int k = 1; k <= 7; ++k) r["kh" + std::to_string(k)] = (double)S.pst.kh[k];
   r["tok_per_cycle"] = S.n_cycles ? (double)S.n_tokens / (double)S.n_cycles : 0.0;
   for (int i = 0; i < 9; ++i) r["hist" + std::to_string(i)] = d.hist[i];
   for (int k = 0; k < 7; ++k) {
@@ -1549,6 +1632,40 @@ void Engine::spec_m1_seam(const SamplingParams& sp, const uint16_t* plog, const 
   hc.assign(16, 0);
   m1_test(reinterpret_cast<const bf16*>(plog), reinterpret_cast<const bf16*>(qlog), L, V, nd, map, K, n_trials, d, reinterpret_cast<unsigned long long*>(h1.data()),
           reinterpret_cast<unsigned long long*>(h2.data()), reinterpret_cast<unsigned long long*>(hc.data()));
+}
+
+void Engine::pld_mtp_seam(const float* p, const float* q, const int32_t* dM, const int32_t* dP, const int32_t* mP, const int32_t* nM, int L, int V, int rule, int n_trials, uint64_t seed,
+                          std::vector<uint64_t>& h1, std::vector<uint64_t>& h2, std::vector<uint64_t>& h23, std::vector<uint64_t>& hfirst, std::vector<uint64_t>& hsrc) {
+  spec_alloc();
+  cudaStream_t s = fast_->s;
+  const size_t nt = (size_t)V * L;
+  DeviceBuffer dp = DeviceBuffer::alloc((size_t)L * V * 4), dq = DeviceBuffer::alloc((size_t)L * V * 4), dm = DeviceBuffer::alloc(nt * 8 * 4), dpl = DeviceBuffer::alloc(nt * 8 * 4),
+               dmp = DeviceBuffer::alloc(nt * 4), dnm = DeviceBuffer::alloc(nt * 4), d1 = DeviceBuffer::alloc((size_t)V * 8), d2 = DeviceBuffer::alloc((size_t)V * V * 8),
+               d3 = DeviceBuffer::alloc((size_t)V * V * 8), df = DeviceBuffer::alloc((size_t)6 * V * 8), ds = DeviceBuffer::alloc(6 * 8);
+  CUDA_CHECK(cudaMemcpyAsync(dp.ptr, p, (size_t)L * V * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(dq.ptr, q, (size_t)L * V * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(dm.ptr, dM, nt * 8 * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(dpl.ptr, dP, nt * 8 * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(dmp.ptr, mP, nt * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemcpyAsync(dnm.ptr, nM, nt * 4, cudaMemcpyHostToDevice, s));
+  CUDA_CHECK(cudaMemsetAsync(d1.ptr, 0, (size_t)V * 8, s));
+  CUDA_CHECK(cudaMemsetAsync(d2.ptr, 0, (size_t)V * V * 8, s));
+  CUDA_CHECK(cudaMemsetAsync(d3.ptr, 0, (size_t)V * V * 8, s));
+  CUDA_CHECK(cudaMemsetAsync(df.ptr, 0, (size_t)6 * V * 8, s));
+  CUDA_CHECK(cudaMemsetAsync(ds.ptr, 0, 6 * 8, s));
+  pld_mtp_test(dp.as<float>(), dq.as<float>(), dm.as<int32_t>(), dpl.as<int32_t>(), dmp.as<int32_t>(), dnm.as<int32_t>(), V, L, rule, n_trials, seed, d1.as<unsigned long long>(),
+               d2.as<unsigned long long>(), d3.as<unsigned long long>(), df.as<unsigned long long>(), ds.as<unsigned long long>(), s);
+  h1.resize(V);
+  h2.resize((size_t)V * V);
+  h23.resize((size_t)V * V);
+  hfirst.resize((size_t)6 * V);
+  hsrc.resize(6);
+  CUDA_CHECK(cudaMemcpyAsync(h1.data(), d1.ptr, (size_t)V * 8, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaMemcpyAsync(h2.data(), d2.ptr, (size_t)V * V * 8, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaMemcpyAsync(h23.data(), d3.ptr, (size_t)V * V * 8, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaMemcpyAsync(hfirst.data(), df.ptr, (size_t)6 * V * 8, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaMemcpyAsync(hsrc.data(), ds.ptr, 6 * 8, cudaMemcpyDeviceToHost, s));
+  CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
 void Engine::spec_accept_seam(const float* p, const int32_t* d, int L, int V, int K, int n_trials, uint64_t seed, std::vector<uint64_t>& h1,

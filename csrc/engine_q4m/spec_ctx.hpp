@@ -12,6 +12,7 @@
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
+#include "engine_q4m/pld_live.hpp"
 #include "engine_q4m/spec.hpp"
 
 namespace q4m {
@@ -134,6 +135,9 @@ struct Engine::SpecCtx {
   bool sampling = false;  // the cycles of the current generation sample
   bool df = false;        // S2: this generation drafts with DFlash2 (set by pf_start; greedy solo requests only)
   int df_k = 3;           // S2: drafts per DFlash cycle
+  std::unique_ptr<PldLive> pld;  // PLD1: prompt-lookup state of a greedy DFlash request (DGXI_PLD=1)
+  bool pld_noq = false;          // PLD1: the last cycle was a PLD cycle whose graph omitted the DFlash query pass (the block in S.dev->draft is stale)
+  PldMtpSt pst;                  // PLD2: auto-K offsets for PLD cycles + K histogram of the MTP cycles
   bool samp_ready = false;
   SpecRun run;
   // ---- Q9 concurrency: per-slot device blocks (the bound slot i uses base + i); slot_swap points dev / mx2 / samp / counts / pbits at them
@@ -185,6 +189,9 @@ struct Engine::SlotX {
   bool sampling = false, samp_ready = false;
   bool df = false;  // S2
   int df_k = 3;
+  std::unique_ptr<PldLive> pld;  // PLD1
+  bool pld_noq = false;
+  PldMtpSt pst;  // PLD2
   SpecRun run;  // resumable prefill (pf_start / pf_step / pf_finish)
 };
 

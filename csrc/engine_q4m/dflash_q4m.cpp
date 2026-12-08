@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -127,7 +128,9 @@ struct Engine::DfCtx {
   int32_t* widx;
   ~DfCtx() {
     if (hsc) cudaFreeHost(hsc);
+    if (hpld) cudaFreeHost(hpld);
   }
+  int32_t* hpld = nullptr;  // PLD1: pinned host copy of the PLD drafts (one H2D copy per PLD cycle, before the graph launch)
   float* hsc = nullptr;  // A2: pinned host copy of the walk scores [8][16] (read by the width policy after the cycle's sync)
   int32_t* dpos;
   bool dump = false;
@@ -259,6 +262,7 @@ void Engine::df_load(const std::string& dir) {
   D.scores = D.take<float>(8 * DF_KSEL);
   D.widx = D.take<int32_t>(8);
   CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&D.hsc), 8 * DF_KSEL * sizeof(float), cudaHostAllocPortable));  // A2 (a few hundred bytes, lives as long as the process)
+  CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&D.hpld), 8 * sizeof(int32_t), cudaHostAllocPortable));  // PLD1
   D.dpos = D.take<int32_t>(4);
   df_attn_setup();
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -620,7 +624,8 @@ void Engine::df_query(int k) {
 // The verify graph of a DFlash cycle: spec_launch_verify with (a) the five tap rows of layers 20 / 24 / 28 / 32 / 36, written by the layer's own attention-side
 // HC rhc_up_mix through RHcArgs.bi2 (set via tap_bi_; bitwise B.bi of the layer, before the MLP-side HC reuses B.bi), (b) the context step after the layers (dev->pos is still the position of row 0), (c) the drafter after the commit.
 void Engine::df_launch_verify(int arg) {
-  const int T = arg & 15, kq = arg >> 4;  // A2: verify width T and query width kq (kq = T - 1 when the width is fixed)
+  const int T = arg & 15, kq = (arg >> 4) & 15;  // A2: verify width T and query width kq (kq = T - 1 when the width is fixed)
+  const bool noq = (arg & 256) != 0;               // PLD1: the graph of a PLD cycle that skips the query pass (the next cycle runs it as its own graph unless it is PLD again)
   FastCtx& f = *fast_;
   SpecCtx& S = *spec_;
   DfCtx& D = *df_;
@@ -725,8 +730,10 @@ void Engine::df_launch_verify(int arg) {
   ca.ple_hist = ple_hist_.as<bf16>();
   ca.ple_normed = B.gvn;
   spec_commit(ca, s);
-  df_query(kq);
+  if (!noq) df_query(kq);
 }
+
+void Engine::df_launch_query(int k) { df_query(k); }
 
 // A1 debug dump (env-gated by df_set_dump, never on a production path): the q rows of the drafts just walked (S.qtok holds them after the cycle's sync) and the verifier's pacc.
 static void df_dump_extra(Engine::DfRound& r, bool sampling, const float* sout, const float* qtok, const int32_t* draft, int k, bool with_pacc, int T) {
@@ -760,6 +767,25 @@ std::vector<int32_t> Engine::df_cycle() {
   const SpecOpts& o = S.o;
   const auto t0 = clk::now();
   if (S.last.pos + 10 > live_cap()) throw std::runtime_error("spec_cycle: no room left in the sequence");
+  // ---- PLD1 (greedy prompt-lookup drafting, DGXI_PLD=1): a lookup hit with total match length >= minlen replaces the DFlash drafts of this cycle (T = 1 + m rows). The host
+  // lookup runs here, after the previous cycle's single sync (no new sync); the drafts reach the device in one pinned H2D copy before the graph launch.
+  int pm = 0;
+  int32_t pd[8] = {0};
+  bool pnoq = false;  // skip variant: this PLD cycle's graph has no query pass
+  if (S.df && !S.sampling && !D.dump) {
+    const PldCfg& pc = pld_cfg();
+    const int pf = df_pld_force_.exchange(0, std::memory_order_relaxed);  // warm-up seam (one shot)
+    if (pf > 0) {
+      pm = std::min(pf & 15, 7);
+      for (int i = 0; i < pm; ++i) pd[i] = S.last.tok;  // junk drafts: the target verifies
+      pnoq = (pf & 16) != 0;
+    } else if (S.pld) {
+      pm = S.pld->plan(pc, pd);
+      pm = std::min(pm, std::max(0, S.last.max_new - S.last.gen - 1));  // drafts beyond the tokens still to be emitted can only be cut off
+      pnoq = pm > 0 && pc.skip;
+    }
+  }
+  if (pm == 0 && S.pld_noq) df_query_flush();  // the previous PLD cycle skipped the query pass and this cycle needs the DFlash block
   const int k = S.df_k;  // drafts per query block = the query width kq (A2: kq >= T - 1)
   const bool adapt = df_adapt_kq(o) > 0;
   const float tau = 0.f;
@@ -778,22 +804,30 @@ std::vector<int32_t> Engine::df_cycle() {
     if (adapt) S.T_next = 1 + df_policy_n_conf(S.last.conf, k, df_adapt_tau(o));
   }
   const int forced = df_force_T_.load(std::memory_order_relaxed);
-  const int T = adapt ? std::max(2, std::min(forced > 0 ? forced : S.T_next, k + 1)) : k + 1;  // A2: the width chosen from the scores of the last block
+  // PLD1: T = 1 + m <= 8 at the query width kq (new keys (7, 5), (8, 5); the noq bit 14 (16384) marks the graph without the query pass; DFlash keys stay < 8192)
+  const int T = pm > 0 ? 1 + pm : adapt ? std::max(2, std::min(forced > 0 ? forced : S.T_next, k + 1)) : k + 1;  // A2: the width chosen from the scores of the last block
   const SpecDev before = S.last;
+  if (pm > 0) {
+    std::memcpy(D.hpld, pd, (size_t)pm * 4);
+    CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(S.dev) + offsetof(SpecDev, draft), D.hpld, (size_t)pm * 4, cudaMemcpyHostToDevice, f.s));
+  }
   try {
     ScrScope scr_scope_(scr_cur_, scr_ok(S.o, S.sampling));  // SH2
-    spec_run_graph(4096 + T + (k != T - 1 ? 16 * k : 0) + vb + (S.sampling ? 2048 : 0) + D.skip * 65536, o.graph, &Engine::df_launch_verify, T | (k << 4));  // A2: key (T, kq)
+    spec_run_graph(4096 + T + (k != T - 1 ? 16 * k : 0) + vb + (S.sampling ? 2048 : 0) + D.skip * 65536 + (pnoq ? 16384 : 0), o.graph, &Engine::df_launch_verify,
+                   T | (k << 4) | (pnoq ? 256 : 0));  // A2: key (T, kq)
   } catch (...) {
     ple_release_late();
     throw;
   }
   if (ple_) {
-    ple_spec_stage(S.last, T);
+    SpecDev lastp = S.last;  // PLD1: the rows of this cycle are staged from the drafts it really consumes
+    if (pm > 0) std::memcpy(lastp.draft, pd, (size_t)pm * 4);
+    ple_spec_stage(lastp, T);
     ple_verify_post_launch(T);
     ple_early_issue(S.dev, 0, f.s);
   }
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
-  if (adapt && !S.sampling) CUDA_CHECK(cudaMemcpyAsync(D.hsc, D.scores, (size_t)k * DF_KSEL * sizeof(float), cudaMemcpyDeviceToHost, f.s));  // A2: same sync, no new one (A3: sampled requests read conf[] of the SpecDev copy above)
+  if (adapt && !S.sampling && !pnoq) CUDA_CHECK(cudaMemcpyAsync(D.hsc, D.scores, (size_t)k * DF_KSEL * sizeof(float), cudaMemcpyDeviceToHost, f.s));  // A2: same sync, no new one (A3: sampled requests read conf[] of the SpecDev copy above)
   if (ple_) {
     ple_->enqueue_readback(f.s);
     ple_early_poll(k);
@@ -817,7 +851,9 @@ std::vector<int32_t> Engine::df_cycle() {
   S.ms_cycles += ms_since(t0);
   S.K_next = k;
   // A2: the next cycle's width from the next block's scores. A3 (sampled): from the walk's max q of each row (d.conf, drawn BEFORE d_s, C1) in the same host copy; static tau (C2)
-  S.T_next = adapt ? 1 + (S.sampling ? df_policy_n_conf(d.conf, k, df_adapt_tau(o)) : df_policy_n(D.hsc, k, df_adapt_tau(o))) : T;
+  S.T_next = pnoq ? 2 : adapt ? 1 + (S.sampling ? df_policy_n_conf(d.conf, k, df_adapt_tau(o)) : df_policy_n(D.hsc, k, df_adapt_tau(o))) : T;
+  S.pld_noq = pnoq;  // PLD1: the block in S.dev->draft is stale; the next non-PLD cycle runs the query first (df_query_flush)
+  if (S.pld) S.pld->commit(out.data(), (int)out.size(), pm);
   if (D.dump) {
     DfRound r;
     r.pos0 = before.pos;
@@ -845,6 +881,23 @@ std::vector<int32_t> Engine::df_cycle() {
     D.rounds.push_back(std::move(r));
   }
   return out;
+}
+
+// PLD1: the DFlash query pass as a graph of its own (key 24576 + kq), run after a PLD cycle that skipped it, when the next cycle is not PLD. One sync (the width policy reads the scores).
+void Engine::df_query_flush() {
+  SpecCtx& S = *spec_;
+  FastCtx& f = *fast_;
+  DfCtx& D = *df_;
+  const int k = S.df_k;
+  const bool adapt = df_adapt_kq(S.o) > 0;
+  spec_run_graph(24576 + k, S.o.graph, &Engine::df_launch_query, k);
+  CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
+  if (adapt) CUDA_CHECK(cudaMemcpyAsync(D.hsc, D.scores, (size_t)k * DF_KSEL * sizeof(float), cudaMemcpyDeviceToHost, f.s));
+  CUDA_CHECK(cudaStreamSynchronize(f.s));
+  S.last = *S.host;
+  S.T_next = adapt ? 1 + df_policy_n(D.hsc, k, df_adapt_tau(S.o)) : 1 + k;
+  S.pld_noq = false;
+  if (S.pld) S.pld->note_flush();
 }
 
 // After the prefill (pf_finish): the context step over the last min(T, 2048) prompt rows (their taps were copied into the tap ring by pf_layer), then the first query block.

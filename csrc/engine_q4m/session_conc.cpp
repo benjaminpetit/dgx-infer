@@ -21,6 +21,7 @@
 #include "engine_q4m/vis_q4m.hpp"  // phase V
 #include "engine_q4m/checksum.hpp"
 #include "engine_q4m/session.hpp"
+#include "engine_q4m/pld_live.hpp"  // PLD2 review fix 3
 
 namespace q4m {
 namespace {
@@ -460,6 +461,7 @@ void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
   const bool failed = std::string(why) == "error";
   if (failed) note_fault(err.c_str());  // review fixes (M1): a sticky CUDA error latches the Runner before anything touches the device again
   const bool dead = fatal_.load();
+  std::string live_sum;  // PLD1 counters of the request (DGXI_PLD=1)
   try {
     if (dead) throw std::runtime_error("engine failed");
     enter(a);
@@ -487,6 +489,17 @@ void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
         auto it = st.find(k);
         return it == st.end() ? 0.0 : it->second;
       };
+      if (st.count("pld_cyc")) {  // PLD1: PLD cycles, drafts accepted, cycles that accepted every draft / none, stand-alone query runs
+        char b[320];
+        std::snprintf(b, sizeof b, "live cyc=%.0f acc=%.0f full=%.0f zero=%.0f flush=%.0f trans=%.0f mtpcyc=%.0f kh=%.0f/%.0f/%.0f/%.0f/%.0f/%.0f/%.0f", g("pld_cyc"), g("pld_acc"), g("pld_full"),
+                      g("pld_zero"), g("pld_flush"), g("pld_trans"), g("mtp_cyc"), g("kh1"), g("kh2"), g("kh3"), g("kh4"), g("kh5"), g("kh6"), g("kh7"));
+        live_sum = b;
+      } else if (g("mtp_cyc") > 0 && q4m::pld_cfg().mtp) {  // PLD2 (review fix 3: only when PLD2 is on, default output unchanged): MTP cycles of a request without a lookup state (PLD off): the K histogram only (auto-K comparison, PLD on against off)
+        char b[160];
+        std::snprintf(b, sizeof b, "live cyc=0 mtpcyc=%.0f kh=%.0f/%.0f/%.0f/%.0f/%.0f/%.0f/%.0f", g("mtp_cyc"), g("kh1"), g("kh2"), g("kh3"), g("kh4"), g("kh5"), g("kh6"), g("kh7"));
+        live_sum = b;
+      }
+      e_.pld_release();  // PLD1: the lookup state (about 100 B per context token) lives only as long as its request
       s.stats_.drafter = a.drafter;  // S4
       s.stats_.drafter_end = (int)g("df");
       s.stats_.cycles = (int)g("cycles");
@@ -506,8 +519,15 @@ void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
     }
   }
   pin_ = nullptr;
+  std::string pld_sum;
+  if (a.pld) {  // PLD shadow (log only)
+    pld_sum = a.pld->finish(0);
+    std::fprintf(stderr, "[pld] req=%llu %s\n", (unsigned long long)a.id, pld_sum.c_str());
+    a.pld.reset();
+  }
   {
     std::lock_guard<std::mutex> lk(s.mu_);
+    s.stats_.pld = live_sum.empty() ? pld_sum : pld_sum.empty() ? live_sum : pld_sum + " " + live_sum;
     s.stats_.restore_ms = a.cs.restore_ms;
     s.stats_.restore_bytes = a.cs.restore_bytes;
     s.stats_.cow_bytes = a.cs.cow_bytes;
@@ -607,6 +627,12 @@ bool Runner::prefill_chunk(Act& a) {
     }
     a.emitted = 1;
     a.last = tok0;
+    if (pld_shadow_enabled()) {  // PLD shadow (log only): the index is built from the request's prompt tokens, a restored request included
+      std::vector<int32_t> ph(r.prompt.size());
+      for (size_t i = 0; i < ph.size(); ++i) ph[i] = vis_true_id(r.prompt[i]);
+      a.pld = std::make_unique<PldShadow>(ph, r.sp.temperature > 0.f, a.id, pld_markers());
+      a.pld->begin(tok0);
+    }
     s.push(&tok0, 1);
     a.ph = Act::DECODE;
     leave(a);
@@ -630,6 +656,7 @@ void Runner::after_cycle(Act& a, std::vector<int32_t>& out) {
     return;
   }
   if (a.emitted + (int)out.size() > a.max_new) out.resize(std::max(0, a.max_new - a.emitted));
+  if (a.pld) a.pld->on_cycle(out.data(), (int)out.size(), a.pld_drafter, a.pld_rows, a.pld_ms, a.pld_live);  // PLD shadow (log only)
   if (!out.empty()) {
     a.emitted += (int)out.size();
     a.last = out.back();
@@ -694,6 +721,25 @@ void Runner::cycle_group(std::vector<Act*> live) {
         Act& a = *live[0];
         enter(a);
         std::vector<int32_t> out = e_.spec_cycle();
+        if (a.pld) {  // PLD shadow (log only): which drafter ran this cycle and its verify rows (host counters of the engine, no device access)
+          a.pld_drafter = e_.df_active() ? 1 : 0;
+          const auto st = e_.spec_stats();
+          auto it = st.find("rows");
+          const double rows = it == st.end() ? 0.0 : it->second;
+          a.pld_rows = (int)(rows - a.pld_rows_prev);
+          a.pld_rows_prev = rows;
+          auto im = st.find("ms_cycles");  // PLD2: cycle time and live-PLD flag of this solo cycle
+          const double ms = im == st.end() ? 0.0 : im->second;
+          auto icy = st.find("cycles");
+          const double cy = icy == st.end() ? 0.0 : icy->second;
+          a.pld_ms = (cy - a.pld_cycs_prev == 1.0) ? (float)(ms - a.pld_ms_prev) : -1.f;  // a batched cycle in between: unknown
+          a.pld_cycs_prev = cy;
+          a.pld_ms_prev = ms;
+          auto ic = st.find("pld_cyc");
+          const double pc = ic == st.end() ? 0.0 : ic->second;
+          a.pld_live = pc > a.pld_cyc_prev ? 1 : 0;
+          a.pld_cyc_prev = pc;
+        }
         leave(a);
         ++a.cs.solo_cycles;
         after_cycle(a, out);
@@ -704,6 +750,10 @@ void Runner::cycle_group(std::vector<Act*> live) {
       std::vector<std::vector<int32_t>> outs;
       e_.spec_cycle_batch(slots, outs);
       for (size_t i = 0; i < live.size(); ++i) {
+        live[i]->pld_drafter = 2;
+        live[i]->pld_rows = -1;
+        live[i]->pld_ms = -1.f;
+        live[i]->pld_live = 0;
         ++live[i]->cs.batch_cycles;
         after_cycle(*live[i], outs[i]);
       }

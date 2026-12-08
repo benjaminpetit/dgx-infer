@@ -37,13 +37,18 @@ services:
     ports: ["${DGXI_BIND:-0.0.0.0}:${DGXI_PORT:-8000}:8000"]
     ipc: host
     ulimits: {memlock: -1}
-    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro", "${DGXI_DFLASH_DIR:-${HOME}/models/qwen4-dflash2}:/dflash:ro"]
-    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-1}"]
+    volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil-mtp1207}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro", "${DGXI_DFLASH_DIR:-${HOME}/models/qwen4-dflash2}:/dflash:ro"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}"]
+    # PLD2 (docs/qwen4_results.md "PLD2"): prompt lookup for sampled requests on the MTP (L >= 8, m <= 7; exact; solo edit-heavy +4-9 %, long agent turns ~+5 %); DGXI_PLD_MTP=0 turns it off.
+    # PLD (docs/qwen4_results.md "PLD1"): greedy prompt-lookup drafting on top of DFlash, greedy (temperature 0) DFlash requests only; sampled requests stay on the MTP. The C++ default is OFF; DGXI_PLD=0 turns it off here.
     # LX: --max-seq up to 1,048,576 is allowed by the launcher (docs/qwen4_results.md "LX"; 524288 is what is served). server.launch_q4m raises the shared --max-seq cap (262144) for this model. arena_mib 1024
     # (the drafter's Q2 reference row needs far less than the default 6 GiB at 1M), bf16 KV. The prefix-cache budget is automatic: MemAvailable after warm-up
     # minus 16 GiB above 131072 (server/engine_q4m.py); add "--cache-gib", "N" to fix it.
+    # Model dir: LIL checkpoint with Qwen's updated MTP weights (1207) grafted in (hard links + model-mtp1207.safetensors; tools/q4m_cuda/q4m_mtp_graft.py,
+    # docs/qwen4_mtp1207.md). DGXI_MODEL_DIR=~/models/qwen4-35b-a3b-nvfp4-lil restores the original MTP.
     # Drafter (combined bench, docs/combined_bench.md): DFlash2 for temperature-0 requests incl. cached follow-ups (bitwise the same output as MTP, faster);
-    # sampled requests too (DGXI_DF_SAMPLED=1, docs/combined_bench_sampled.md: code +14%, 4K/32K +27-32%, agent turns at parity; set 0 for MTP). "--drafter", "mtp" restores the old default.
+    # sampled requests use the (1207) MTP: DGXI_DF_SAMPLED=0, owner decision 2026-12-08 for Claude Code traffic (tools: MTP +9-13%, docs/qwen4_mtp_k.md);
+    # no per-request switching (it would cost drafter state on prefix-cache follow-ups). DGXI_DF_SAMPLED=1 = DFlash for sampled (better for code/long docs without tools). "--drafter", "mtp" restores the old default.
     entrypoint: ["python3", "-m", "server.launch_q4m"]
     command: ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests",
               "--max-seq", "524288", "--kv-fmt", "bf16", "--max-body-mib", "64", "--opts", "{\"arena_mib\":1024}",

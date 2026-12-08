@@ -223,6 +223,8 @@ class Gen:
             tr, ac = st.get("tries") or [], st.get("acc") or []
             pos = "/".join(f"{(a / t):.2f}" for a, t in list(zip(ac, tr))[:3] if t) if tr else ""
             conc += f" drafter={drf}" + (f" acc_pos={pos}" if pos else "")
+        if st.get("pld"):  # PLD shadow measurement (DGXI_PLD_SHADOW=1): aggregates of the request, log only
+            conc += " pld[" + str(st["pld"]) + "]"
         log.info("%s P=%d cached=%d(%s) completion=%d ttft_engine=%.0fms ttft_http=%.0fms queue=%.0fms decode=%.1f tok/s "
                  "tok/cycle=%.2f finish=%s%s%s%s", self.api, self.P, st.get("cached_tokens", 0) or 0, src, n, st.get("ttft_ms", 0) or 0,
                  http_ttft, st.get("queue_ms", 0) or 0, tps, tpc, self.finish,

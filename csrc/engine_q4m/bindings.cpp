@@ -23,6 +23,7 @@ std::map<std::string, double> lx_attn_check(int N, int T, uint32_t seed);
 }  // namespace q4m
 // ---- LX end
 #include "engine_q4m/pf_q4m_ops.hpp"
+#include "engine_q4m/pld_live.hpp"  // PLD1
 #include "engine_q4m/ple_q4m_stage.hpp"
 #include "engine_q4m/session.hpp"
 #include "engine_q4m/spec.hpp"
@@ -748,6 +749,21 @@ NB_MODULE(_dgxi_q4m, m) {
       .def("df_info", [](PyEngine& p) { return p.e->df_info(); })
       .def("df_set_skip", [](PyEngine& p, int mask) { p.e->df_set_skip(mask); }, nb::arg("mask"))
       .def("df_set_dump", [](PyEngine& p, bool on) { p.e->df_set_dump(on); }, nb::arg("on"))
+      .def_static("pld_set", [](bool on, int minlen, int maxm, bool skip, bool fp2, int mtp, int mtp_minlen) {  // PLD1 test seam (gates: PLD on / off in one process); takes effect at the next request
+        q4m::PldCfg& c = q4m::pld_cfg_mut();
+        c.on = on;
+        c.minlen = std::max(3, minlen);
+        c.maxm = std::max(1, std::min(7, maxm));
+        c.skip = skip;
+        c.fp2 = fp2;
+        if (mtp >= 0) c.mtp = mtp != 0;  // PLD2: PLD cycles inside the MTP solo cycle (-1 = unchanged)
+        if (mtp_minlen > 0) c.mtp_minlen = std::max(3, mtp_minlen);  // PLD2: threshold of the MTP PLD cycles (0 = unchanged)
+      }, nb::arg("on"), nb::arg("minlen") = 12, nb::arg("maxm") = 7, nb::arg("skip") = true, nb::arg("fp2") = true, nb::arg("mtp") = -1, nb::arg("mtp_minlen") = 0)
+      .def("spec_pld_force", [](PyEngine& p, int m) { p.e->spec_pld_force(m); }, nb::arg("m"))  // PLD2 warm-up / test seam (one shot)
+      .def_static("pld_mtp_on", []() { return q4m::pld_cfg().mtp; })
+      .def_static("pld_on", []() { return q4m::pld_cfg().on; })  // PLD1: the C++ switch (env DGXI_PLD), for the server warm-up decision
+      .def_static("pld_skip", []() { return q4m::pld_cfg().skip; })
+      .def("df_pld_force", [](PyEngine& p, int m, bool noq) { p.e->df_pld_force(m, noq); }, nb::arg("m"), nb::arg("noq") = false)  // PLD1 warm-up / test seam (one shot)
       .def("df_force_t", [](PyEngine& p, int T) { p.e->df_force_t(T); }, nb::arg("T"))  // A2 warm-up / test seam: pin the adaptive verify width (0 = policy)
       .def("df_adapt_kq", [](PyEngine& p, bool sampled) {  // A2: query width of a default-k request (0 = adaptive width off, drafter not loaded / not the default); A3: sampled = a temperature > 0 request
         if (!p.e->df_loaded() || q4m::df_default_drafter() != 1) return 0;
@@ -942,6 +958,24 @@ NB_MODULE(_dgxi_q4m, m) {
         return r;
       }, nb::arg("p_logits"), nb::arg("q_logits"), nb::arg("map"), nb::arg("K"), nb::arg("n_trials"), nb::arg("temperature") = 1.f, nb::arg("top_k") = 0,
          nb::arg("top_p") = 1.f, nb::arg("min_p") = 0.f, nb::arg("seed") = (uint64_t)1)
+      .def("pld_mtp_test", [](PyEngine& p, F32 pr, F32 qr, I32 dM, I32 dP, I32 mP, I32 nM, int rule, int n_trials, uint64_t seed) {  // PLD2 seam (docs/qwen4_pld2_plan.md 2.5)
+        const int V = (int)pr.shape(1), L = (int)pr.shape(0);
+        const size_t nt = (size_t)V * L;
+        if (V > 64 || L < 10 || (int)qr.shape(0) != L || (int)qr.shape(1) != V || dM.size() != nt * 8 || dP.size() != nt * 8 || mP.size() != nt || nM.size() != nt)
+          throw std::runtime_error("pld_mtp_test: p, q [L >= 10][V <= 64]; dM, dP [V][L][8]; mP, nM [V][L]");
+        std::vector<uint64_t> h1, h2, h23, hf, hs;
+        {
+          nb::gil_scoped_release rel;
+          p.e->pld_mtp_seam(pr.data(), qr.data(), dM.data(), dP.data(), mP.data(), nM.data(), L, V, rule, n_trials, seed, h1, h2, h23, hf, hs);
+        }
+        nb::dict r;
+        r["h1"] = make_np<uint64_t>(h1.data(), {(size_t)V});
+        r["h2"] = make_np<uint64_t>(h2.data(), {(size_t)V, (size_t)V});
+        r["h23"] = make_np<uint64_t>(h23.data(), {(size_t)V, (size_t)V});
+        r["hfirst"] = make_np<uint64_t>(hf.data(), {(size_t)6, (size_t)V});
+        r["hsrc"] = make_np<uint64_t>(hs.data(), {(size_t)6});
+        return r;
+      }, nb::arg("p"), nb::arg("q"), nb::arg("dM"), nb::arg("dP"), nb::arg("mP"), nb::arg("nM"), nb::arg("rule"), nb::arg("n_trials"), nb::arg("seed") = (uint64_t)1)
       .def("spec_accept_test", [](PyEngine& p, F32 pr, I32 d, int K, int n_trials, uint64_t seed) {
         const int V = (int)pr.shape(1), L = (int)pr.shape(0);
         if (K < 1 || K > 7 || L < K + 2 || (int)d.size() < K + 2) throw std::runtime_error("spec_accept_test: p [K+2][V], d [K+2]");
@@ -1108,6 +1142,7 @@ NB_MODULE(_dgxi_q4m, m) {
           d["end_digest"] = dg;
           d["end_rows"] = st.end_rows;
         }
+        if (!st.pld.empty()) d["pld"] = st.pld;  // PLD shadow aggregates (DGXI_PLD_SHADOW=1)
         d["moves"] = st.moves;
         d["start_slot"] = st.start_slot;
         // ---- end Q8
@@ -1151,6 +1186,11 @@ NB_MODULE(_dgxi_q4m, m) {
         return q4m::Engine::df_adapt_kq(o);
       }, nb::arg("sampled") = false)
       .def("df_force_t", [](ServeEngine& w, int T) { w.e->df_force_t(T); }, nb::arg("T"))
+      .def_static("pld_on", []() { return q4m::pld_cfg().on; })
+      .def_static("pld_skip", []() { return q4m::pld_cfg().skip; })
+      .def("df_pld_force", [](ServeEngine& w, int m, bool noq) { w.e->df_pld_force(m, noq); }, nb::arg("m"), nb::arg("noq") = false)  // PLD1
+      .def_static("pld_mtp_on", []() { return q4m::pld_cfg().mtp; })  // PLD2
+      .def("spec_pld_force", [](ServeEngine& w, int m) { w.e->spec_pld_force(m); }, nb::arg("m"))
       .def_static("load", &serve_load, nb::arg("model_dir"), nb::arg("opts") = nb::dict(), nb::rv_policy::take_ownership)
       .def("start", [](ServeEngine& w, I32 t, int max_new, std::vector<int32_t> stop, bool spec, int spec_k, std::optional<bool> graph, float temperature,
                        int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed, bool use_cache, std::vector<int> snap_at,

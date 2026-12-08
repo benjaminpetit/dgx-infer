@@ -95,6 +95,9 @@ void Engine::slot_swap(Slot& s) {
     std::swap(S.samp_ready, x.samp_ready);
     std::swap(S.df, x.df);  // S2 (DFlash2): which drafter the sequence in this slot uses
     std::swap(S.df_k, x.df_k);
+    std::swap(S.pld, x.pld);  // PLD1
+    std::swap(S.pld_noq, x.pld_noq);
+    std::swap(S.pst, x.pst);  // PLD2
     std::swap(S.run, x.run);
   }
 }
@@ -271,6 +274,11 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   xb.df = xa.df;  // S2
   if (df_owner_slot_ == src) df_owner_slot_ = dst;  // S3 review (S2 finding): ownership moves with the sequence
   xb.df_k = xa.df_k;
+  xb.pld = std::move(xa.pld);  // PLD1
+  xb.pld_noq = xa.pld_noq;
+  xa.pld_noq = false;
+  xb.pst = xa.pst;  // PLD2
+  xa.pst = PldMtpSt();
   xb.nd = xa.nd;
   xb.gnd = xa.gnd;
   // device blocks of the speculation (per slot index): the SpecDev block (max_seq / max_new of the new slot), the drafter row, the sampler block, counts, prompt bits

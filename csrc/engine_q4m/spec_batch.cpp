@@ -682,6 +682,7 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
     x.n_cycles += 1;
     x.n_tokens += (int64_t)o.size();
     x.n_rows += 2;
+    if (x.pld) x.pld->commit(o.data(), (int)o.size(), 0);  // PLD2: the history of the request sees the tokens of a batched cycle (no PLD cycle runs here)
     x.ms_cycles += ms;
     x.K_next = x.o.k > 0 ? x.o.k : 2;  // a solo cycle after a batched one starts from here
     x.T_next = 2;
