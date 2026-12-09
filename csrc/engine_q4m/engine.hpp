@@ -233,6 +233,7 @@ class Engine {
   void set_draft_order(const std::vector<int32_t>& ids);
   int draft_order_size() const { return (int)dv_ids_.size(); }
   void set_qsa_onepass(bool on);  // QS: one-pass QSA select for the verify rows of one sequence (env DGXI_QSA_ONEPASS=1 at start); does not drop graphs (bit-22 graph keys keep the two variants apart)
+  void set_qsa_onepass_b(bool on, bool between_cycles = false);  // QB: the same select for the batched cycles (env DGXI_QSA_ONEPASS_B=1, needs DGXI_QSA_ONEPASS=1); the batched graph keys carry bit 16
   void set_attn_lanes(bool on);  // speed hunt: attention lanes in the batched cycle (default on); per row bitwise either way; drops the batched graphs
   void spec_sampler_test(const SamplingParams& sp, const uint16_t* logits, int R, const int32_t* counts, const uint32_t* pbits, const int32_t* vtok, int pos,
                          std::vector<float>& p, std::vector<float>& pacc, std::vector<int32_t>& res, std::vector<int32_t>& full, int flags);
@@ -437,6 +438,7 @@ class Engine {
   struct ScrHead;
   std::shared_ptr<ScrHead> scr_;
   bool scr_ready_ = false;
+  bool qb_cur_ = false;   // QB: the batched launches being made now use the one-pass select (read once per cycle / warm-up capture: part of the graph key, bit 16)
   bool scr_cur_ = false;  // the lm_head launch being made now is the screened one (set by ScrScope around a cycle / step; part of the graph key)
   void screen_build();
   void screen_report();

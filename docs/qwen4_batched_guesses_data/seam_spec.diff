@@ -1,0 +1,36 @@
+--- /Users/user/src/dgx-infer/csrc/engine_q4m/spec.cpp	2026-12-09 05:03:59
++++ spec.cpp	2026-12-09 16:08:13
+@@ -23,6 +23,9 @@
+ #include "engine_q4m/dflash_q4m.hpp"      // DQ: df_quantize
+ 
+ namespace q4m {
++bool bg_idlog_on();  // BG measurement seam (spec_batch.cpp)
++void bg_idlog_copy(int L, const int32_t* ids, int T, cudaStream_t s);
++void bg_idlog_flush(int kind, int rows, int n, const int* slots, const int* T);
+ namespace {
+ using clk = std::chrono::steady_clock;
+ double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
+@@ -459,6 +462,7 @@
+   ma.inj = B.inj_m;
+   ma.Xout = Xout;
+   rmoe_topk(ma, s);
++  if (!mtp) bg_idlog_copy(L, B.ids, T, s);  // BG seam
+   PROF("moe_topk_union");
+   rmoe_gate_up(ma, s);
+   PROF("moe_gate_up");
+@@ -1128,6 +1132,7 @@
+   SpecCtx& S = *spec_;
+   FastCtx& f = *fast_;
+   if (S.done) return {};
++  bg_idlog_on();  // BG seam: device buffer / file before any capture
+   if (S.df) return df_cycle();  // S2 (DFlash2): the whole cycle is dflash_q4m.cpp's
+   if (S.fatal) throw std::runtime_error("spec_cycle: a staged-row check failed in an earlier cycle of this sequence; its state is desynchronised (start it again)");
+   const SpecOpts& o = S.o;
+@@ -1201,6 +1206,7 @@
+     }
+   }
+   const SpecDev& d = *S.host;
++  if (bg_idlog_on()) { const int sl_ = cur_; bg_idlog_flush(0, T, 1, &sl_, &T); }  // BG seam
+   S.last = d;
+   std::vector<int32_t> out(d.emit, d.emit + std::max(0, std::min(d.n_emit, 8)));
+   S.done = d.done != 0;

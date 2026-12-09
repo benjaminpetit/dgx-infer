@@ -205,7 +205,42 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
       aa.vs = fp8 ? q.v_scale : 1.0f;
       aa.ao = B.ao + (size_t)t * NQ * HD;
     };
-    if (attn_lanes_ && !sel_needs_long() && T <= ATTN_LANES) {
+    if (qb_cur_ && T <= ATTN_LANES && P.n <= 4) {
+      // QB (DGXI_QSA_ONEPASS_B=1 with DGXI_QSA_ONEPASS=1): one-pass select for the batched cycle. The prep rounds as in the lanes path below; then ONE score launch per row count over the
+      // compressed keys of every sequence (each sequence's keys are read once for all its rows), ONE exact long select over all rows (row r at its own ctl[r].pos),
+      // the lane attention. Per row bitwise the per-row path (docs/qwen4_results.md QS.2 / QB); works in both graph variants (no long-select dependence).
+      for (int i = 0; i < P.n; ++i)  // the rows of the sequences are consecutive from row 0 (the 8-row score workspace is indexed by cycle row)
+        if (P.row0[i] != (i ? P.row0[i - 1] + P.T[i - 1] : 0) || P.row0[i] + P.T[i] > ATTN_LANES) throw std::runtime_error("QB: batched rows must be consecutive from row 0 and at most 8");
+      int maxT = 0;
+      for (int i = 0; i < P.n; ++i) maxT = std::max(maxT, P.T[i]);
+      AttnLanes al{};
+      SelArgs unused{};
+      int nr = 0;
+      for (int r = 0; r < maxT; ++r) {
+        AttnPrepLanes pl{};
+        int n = 0;
+        for (int i = 0; i < P.n; ++i) {
+          if (P.T[i] <= r) continue;
+          const int t = P.row0[i] + r;
+          row_args(t, B.selL + (size_t)t * 2052, B.partL + (size_t)nr * ATTN_PART_ROW, pl.a[n], unused, al.a[nr]);
+          ++n;
+          ++nr;
+        }
+        pl.n = n;
+        attn_prep_lanes(pl, s);
+      }
+      al.n = nr;
+      QsOnePassLanes ql{};
+      for (int i = 0; i < P.n; ++i) {
+        Slot& sl = slots_[P.slot[i]];
+        const bf16* ck = mtp ? sl.x->mck.as<bf16>() : sl.x->ck.at(L).as<bf16>();
+        const int ld = qsa_onepass_ld(cfg_.max_seq);
+        ql.a[ql.n++] = QsOnePass{ctl + P.row0[i], B.iqq + (size_t)P.row0[i] * IDX_H * IDX_D, ck, B.selL + (size_t)P.row0[i] * 2052,
+                                 B.opws + (size_t)P.row0[i] * ld, ld, P.T[i], cfg_.max_seq};
+      }
+      qsa_select_onepass_b(ql, s);
+      attn_decode_lanes(al, s);
+    } else if (attn_lanes_ && !sel_needs_long() && T <= ATTN_LANES) {
       // Speed hunt (attention lanes): round r stores the keys of row r of every sequence in one prep launch (rows of different sequences are independent; a
       // sequence's rows stay in stream order across the rounds). Select / split / combine of a row read only cache rows and compressed blocks at or below its own
       // position, which the later rounds do not write, so they run once for all rows after the last prep round. Per row bitwise the per-row launches below.
@@ -610,7 +645,8 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   // Q9b: every sequence below 64K rows: the graph without the long-select kernels (no-ops for such rows)
   bool shortp = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB;
   for (int k = 0; k < n; ++k) shortp = shortp && slots_[P.slot[k]].x->last.pos + 24 < 65536;
-  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0);  // SH2: bit 15 = screened lm_head
+  qb_cur_ = qsa_onepass_b_on();  // QB: once per cycle, for the key and the launches of the (lazy) capture
+  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0) | (qb_cur_ ? 1 << 16 : 0);  // SH2: bit 15 = screened lm_head; QB: bit 16 = one-pass select
   ScrScope scr_scope_(scr_cur_, scr_all);  // SH2: the (lazy) capture below launches the screened variant; spec_launch_verify_b reads scr_cur_
   SelLongGuard sel_guard(!shortp);
   if (bg_pdl_ != f.pdl || bg_fp8_ != kv_fp8_ || bg_nd_ != P.nd) {
@@ -720,7 +756,14 @@ void Engine::set_qsa_onepass(bool on) {  // QS
   if (on == qsa_onepass_on()) return;
   if (spec_ && spec_->active) throw std::runtime_error("set_qsa_onepass: a speculation is active");
   CUDA_CHECK(cudaDeviceSynchronize());
-  qsa_onepass_set(on);  // the verify / chain graphs are keyed by the flag (spec_run_graph), the batched graphs do not use the one-pass path
+  qsa_onepass_set(on);  // the verify / chain graphs are keyed by the flag (spec_run_graph), QB: the batched graphs are keyed by it too (bit 16)
+}
+
+void Engine::set_qsa_onepass_b(bool on, bool between_cycles) {  // between_cycles: A/B seam of the benches, the flag is read once per cycle (qb_cur_)  // QB
+  if (on == qsa_onepass_b_on()) return;
+  if (!between_cycles && spec_ && spec_->active) throw std::runtime_error("set_qsa_onepass_b: a speculation is active");
+  CUDA_CHECK(cudaDeviceSynchronize());
+  qsa_onepass_b_set(on);  // the batched graphs are keyed by it (bit 16), both variants coexist
 }
 
 void Engine::batch_warm(int nd) {
@@ -764,8 +807,9 @@ void Engine::batch_warm(int nd) {
       P.n = k;
       P.rows = 2 * k;
       bplan_ = P;
+      qb_cur_ = qsa_onepass_b_on();
       for (int sv = scr_ready_ ? 1 : 0; sv >= 0; --sv) {  // SH2: the screened variant and the full-head variant (a plan with an ineligible slot) are both warmed
-      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10) | (sv ? 1 << 15 : 0);
+      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10) | (sv ? 1 << 15 : 0) | (qb_cur_ ? 1 << 16 : 0);
       ScrScope scr_scope_(scr_cur_, sv != 0);
       if (bgraphs_.count(key)) continue;
       cudaGraph_t g;

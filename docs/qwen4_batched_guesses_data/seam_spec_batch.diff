@@ -1,0 +1,233 @@
+--- /Users/user/src/dgx-infer/csrc/engine_q4m/spec_batch.cpp	2026-12-09 05:03:59
++++ spec_batch.cpp	2026-12-09 16:08:22
+@@ -9,7 +9,10 @@
+ // pointers taken from the batch plan; they are captured into one CUDA graph per (slot mask, sampled mask).
+ #include <algorithm>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <vector>
+ #include <stdexcept>
+ 
+ #include "engine_q4m/engine.hpp"
+@@ -24,7 +27,42 @@
+ namespace {
+ using clk = std::chrono::steady_clock;
+ double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
++// ===== BG measurement seam (docs/qwen4_batched_guesses.md; NOT for merge): DGXI_BG_K = max drafts per sequence in a batched cycle (rows <= TMAX,
++// round-robin), with a batched MTP chain step over the chained sequences; DGXI_BG_IDLOG = file: routed expert ids of every verify row (main model).
++int bg_kmax() { const char* e = std::getenv("DGXI_BG_K"); int k = e ? std::atoi(e) : 1; return std::max(1, std::min(k, 3)); }
++const FastCtl* g_mctl_over = nullptr;
++int g_chk[4] = {0, 0, 0, 0};
++FastCtl* g_mctl1 = nullptr;
++bf16* g_chx = nullptr;
++int32_t* g_idl = nullptr;
++int g_idl_on = -1;
++FILE* g_idf = nullptr;
+ }  // namespace
++bool bg_idlog_on() {
++  if (g_idl_on < 0) {
++    const char* e = std::getenv("DGXI_BG_IDLOG");
++    g_idl_on = (e && e[0]) ? 1 : 0;
++    if (g_idl_on) {
++      g_idf = std::fopen(e, "ab");
++      CUDA_CHECK(cudaMalloc(&g_idl, 40 * 64 * sizeof(int32_t)));
++    }
++  }
++  return g_idl_on == 1;
++}
++void bg_idlog_copy(int L, const int32_t* ids, int T, cudaStream_t s) {
++  if (!bg_idlog_on()) return;
++  CUDA_CHECK(cudaMemcpyAsync(g_idl + L * 64, ids, (size_t)T * 8 * sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
++}
++void bg_idlog_flush(int kind, int rows, int n, const int* slots, const int* T) {
++  if (!bg_idlog_on()) return;
++  static std::vector<int32_t> h(40 * 64);
++  CUDA_CHECK(cudaMemcpy(h.data(), g_idl, h.size() * 4, cudaMemcpyDeviceToHost));
++  int32_t hdr[12] = {0x42474944, kind, rows, n, 0, 0, 0, 0, 0, 0, 0, 0};
++  for (int i = 0; i < n && i < 4; ++i) { hdr[4 + i] = slots[i]; hdr[8 + i] = T[i]; }
++  std::fwrite(hdr, 4, 12, g_idf);
++  for (int L = 0; L < 40; ++L) std::fwrite(h.data() + L * 64, 4, (size_t)rows * 8, g_idf);
++  std::fflush(g_idf);
++}
+ 
+ void Engine::spec_launch_ple_rows_b(bf16* X) {
+   FastCtx& f = *fast_;
+@@ -314,6 +352,7 @@
+   ma.inj = B.inj_m;
+   ma.Xout = Xout;
+   rmoe_topk(ma, s);
++  if (!mtp) bg_idlog_copy(L, B.ids, T, s);  // BG seam
+   rmoe_gate_up(ma, s);
+   rmoe_down_combine(ma, s);
+ }
+@@ -326,7 +365,8 @@
+   const MtpW& mw = w_.mtp;
+   cudaStream_t s = f.s;
+   const int T = bplan_.rows;
+-  MtpPreArgs pa{T, w_.embed.as<bf16>(), S.mctl, hid, mw.pre_norm_e.as<float>(), mw.pre_norm_h.as<float>(), c_.eps, B.e1, B.h1};
++  const FastCtl* mc = g_mctl_over ? g_mctl_over : S.mctl;  // BG seam: the batched chain step
++  MtpPreArgs pa{T, w_.embed.as<bf16>(), mc, hid, mw.pre_norm_e.as<float>(), mw.pre_norm_h.as<float>(), c_.eps, B.e1, B.h1};
+   mtp_pre_norm(pa, s);
+   RGemvParams e{};
+   e.T = T;
+@@ -349,7 +389,7 @@
+     rgemv(h, s);
+   }
+   mtp_merge_rows(B.hh, B.ee, T, B.X0, s);
+-  spec_launch_layer_rows_b(c_.n_layers, B.X0, Xout, S.mctl, true);
++  spec_launch_layer_rows_b(c_.n_layers, B.X0, Xout, mc, true);
+   RHcArgs hf{};
+   hf.T = T;
+   hf.X = Xout;
+@@ -522,6 +562,49 @@
+       draft_pick(S.devB + P.slot[i], S.mlogitsB + (size_t)i * VOCAB, 0, P.nd, dv_map(P.nd), s);
+     }
+     mtp_chain_arm(S.devB + P.slot[i], s);
++  }
++  // BG seam: batched MTP chain steps for the sequences with K >= 2 (one row per chained sequence per step; the solo chain graph's arithmetic per row)
++  int maxst = 0, nch = 0, map[4];
++  for (int i = 0; i < P.n; ++i)
++    if (g_chk[i] > 0) {
++      map[nch++] = i;
++      maxst = std::max(maxst, g_chk[i]);
++    }
++  if (nch > 0) {
++    for (int j = 0; j < nch; ++j)
++      if (g_chk[map[j]] != maxst) throw std::runtime_error("bg seam: chained sequences need equal K");
++    const BPlan save = bplan_;
++    BPlan C;
++    C.n = nch;
++    C.rows = nch;
++    C.nd = P.nd;
++    for (int j = 0; j < nch; ++j) {
++      C.slot[j] = P.slot[map[j]];
++      C.row0[j] = j;
++      C.T[j] = 1;
++      C.row_group[j] = j;
++      CUDA_CHECK(cudaMemcpyAsync(g_chx + (size_t)j * H4, S.mx2B + (size_t)C.slot[j] * H4, (size_t)H4 * 2, cudaMemcpyDeviceToDevice, s));
++    }
++    for (int st = 0; st < maxst; ++st) {
++      for (int j = 0; j < nch; ++j) mtp_chain_ctl(S.devB + C.slot[j], g_mctl1 + j, s);
++      bplan_ = C;
++      g_mctl_over = g_mctl1;
++      spec_launch_mtp_rows_b(g_chx, g_chx);
++      bplan_ = save;
++      g_mctl_over = nullptr;
++      RGemvParams ch{};
++      ch.T = nch;
++      ch.K = 2048;
++      ch.x = S.mb.bi;
++      ch.xstride = H;
++      ch.nseg = 1;
++      ch.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogitsB, VOCAB);
++      ch.seg[0].rows = P.nd;
++      if (dv_on(P.nd)) dq_head_seg(ch.seg[0], P.nd, false);
++      rfinish(ch);
++      rgemv(ch, s);
++      for (int j = 0; j < nch; ++j) draft_pick(S.devB + C.slot[j], S.mlogitsB + (size_t)j * VOCAB, 1, P.nd, dv_map(P.nd), s);
++    }
+   }
+ }
+ 
+@@ -561,6 +644,7 @@
+   if (n < 1 || n > kMaxSlots || n * 2 > TMAX) throw std::runtime_error("spec_cycle_batch: 1 to 4 slots");
+   if (slots_.empty()) throw std::runtime_error("spec_cycle_batch: slots_init was not called");
+   slot_park();
++  bg_idlog_on();  // BG seam: device buffer / file before any capture
+   // S2: a batched cycle is MTP (K = 1) and leaves the DFlash drafter state behind: the sequences of these slots give up DFlash for the rest of their request
+   for (int sl : slots)
+     if (sl >= 0 && sl < n_slots_) {
+@@ -595,22 +679,49 @@
+     if (k == 0) P.nd = x.nd;
+     else if (x.nd != P.nd) throw BatchSlotError(sl, "spec_cycle_batch: slots with different draft vocabularies");
+     P.slot[k] = sl;
+-    P.row0[k] = 2 * k;
+-    P.T[k] = 2;
+     P.samp[k] = x.sampling;
+     P.m1[k] = spec_m1_on(x);
+-    P.row_group[2 * k] = P.row_group[2 * k + 1] = k;
+     mask |= 1 << sl;
+     if (x.sampling) smask |= 1 << sl;
+     if (P.m1[k]) m1mask |= 1 << sl;
+     scr_all = scr_all && scr_ok(x.o, x.sampling);  // SH2
+   }
+-  P.rows = 2 * n;
++  // BG seam: K per sequence (round-robin while rows <= TMAX), rows = 1 + min(K, drafts available)
++  const int kmax = bg_kmax();
++  int Kt[4] = {1, 1, 1, 1};
++  int krows = 2 * n;
++  for (bool grew = kmax > 1; grew;) {
++    grew = false;
++    for (int k = 0; k < n; ++k)
++      if (Kt[k] < kmax && krows + 1 <= TMAX) {
++        ++Kt[k];
++        ++krows;
++        grew = true;
++      }
++  }
++  int rows = 0, tbits = 0;
++  for (int k = 0; k < n; ++k) {
++    const int np = std::max(1, slots_[P.slot[k]].x->last.n_prod);
++    if (P.m1[k] && Kt[k] > 1) throw std::runtime_error("bg seam: M1 with K > 1");
++    P.T[k] = 1 + std::min(Kt[k], np);
++    P.row0[k] = rows;
++    for (int t = 0; t < P.T[k]; ++t) P.row_group[rows + t] = k;
++    rows += P.T[k];
++    g_chk[k] = Kt[k] - 1;
++    tbits |= (P.T[k] - 2) << (2 * k);
++  }
++  for (int k = n; k < 4; ++k) g_chk[k] = 0;
++  if (ple_ && rows != 2 * n) throw std::runtime_error("bg seam: PLE offload staging supports 2 rows per sequence only");
++  if (kmax > 1 && !g_mctl1) {
++    CUDA_CHECK(cudaMalloc(&g_mctl1, sizeof(FastCtl) * 4));
++    CUDA_CHECK(cudaMalloc(&g_chx, (size_t)4 * H4 * 2));
++  }
++  P.rows = rows;
+   bplan_ = P;
+   // Q9b: every sequence below 64K rows: the graph without the long-select kernels (no-ops for such rows)
+   bool shortp = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB;
+   for (int k = 0; k < n; ++k) shortp = shortp && slots_[P.slot[k]].x->last.pos + 24 < 65536;
+-  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0);  // SH2: bit 15 = screened lm_head
++  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0) | (tbits << 16) | ((kmax - 1) << 24);  // SH2: bit 15 = screened lm_head; BG seam bits 16+
+   ScrScope scr_scope_(scr_cur_, scr_all);  // SH2: the (lazy) capture below launches the screened variant; spec_launch_verify_b reads scr_cur_
+   SelLongGuard sel_guard(!shortp);
+   if (bg_pdl_ != f.pdl || bg_fp8_ != kv_fp8_ || bg_nd_ != P.nd) {
+@@ -647,9 +758,11 @@
+     CUDA_CHECK(cudaGraphLaunch(it->second, f.s));
+   }
+   } catch (...) {
++    for (int k = 0; k < 4; ++k) g_chk[k] = 0;
+     ple_release_late();  // review 3 (q10 M2): an eager launch that threw after layer 1 left a kernel spinning on the late-staging flag
+     throw;
+   }
++  for (int k = 0; k < 4; ++k) g_chk[k] = 0;  // BG seam
+   if (ple_) {
+     try {
+       ple_stage_batch();
+@@ -678,6 +791,7 @@
+     }
+   }
+   const double ms = ms_since(t0);
++  if (bg_idlog_on()) bg_idlog_flush(1, P.rows, n, P.slot, P.T);  // BG seam
+   out.assign(n, {});
+   for (int k = 0; k < n; ++k) {
+     const int sl = P.slot[k];
+@@ -689,14 +803,14 @@
+     x.done = d.done != 0;
+     x.n_cycles += 1;
+     x.n_tokens += (int64_t)o.size();
+-    x.n_rows += 2;
++    x.n_rows += P.T[k];
+     if (x.pld) x.pld->commit(o.data(), (int)o.size(), 0);  // PLD2: the history of the request sees the tokens of a batched cycle (no PLD cycle runs here)
+     x.ms_cycles += ms;
+     x.K_next = x.o.k > 0 ? x.o.k : 2;  // a solo cycle after a batched one starts from here
+     x.T_next = 2;
+   }
+   bstats_.cycles += 1;
+-  bstats_.rows += 2 * n;
++  bstats_.rows += P.rows;
+   bstats_.ms += ms;
+ }
+ 

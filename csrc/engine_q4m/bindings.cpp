@@ -21,6 +21,7 @@ namespace q4m {
 std::map<std::string, double> lx_select_check(int N, int T, uint32_t seed, int mode, int pf_min_nb);
 std::map<std::string, double> lx_attn_check(int N, int T, uint32_t seed);
 std::map<std::string, double> qs_onepass_check(int N, int T, uint32_t seed, int mode, int with_attn);  // QS
+std::map<std::string, double> qb_onepass_check(const std::vector<int>& Ns, const std::vector<int>& Ts, uint32_t seed, int mode, int with_attn, int pos_mode);  // QB
 }  // namespace q4m
 // ---- LX end
 #include "engine_q4m/pf_q4m_ops.hpp"
@@ -893,6 +894,7 @@ NB_MODULE(_dgxi_q4m, m) {
          nb::arg("frequency_penalty") = 0.f)
       .def("set_attn_lanes", [](PyEngine& p, bool on) { p.e->set_attn_lanes(on); })
       .def("set_qsa_onepass", [](PyEngine& p, bool on) { p.e->set_qsa_onepass(on); })
+      .def("set_qsa_onepass_b", [](PyEngine& p, bool on, bool between_cycles) { p.e->set_qsa_onepass_b(on, between_cycles); }, nb::arg("on"), nb::arg("between_cycles") = false)
       .def("set_draft_order", [](PyEngine& p, const std::string& path) {
         p.e->set_draft_order(path.empty() ? std::vector<int32_t>() : read_draft_order(path));
         return p.e->draft_order_size();
@@ -1392,6 +1394,16 @@ NB_MODULE(_dgxi_q4m, m) {
     for (auto& kv : r) d[kv.first.c_str()] = kv.second;
     return d;
   }, nb::arg("N"), nb::arg("T") = 8, nb::arg("seed") = 1, nb::arg("mode") = 0, nb::arg("with_attn") = 1);
+  m.def("qb_onepass_check", [](std::vector<int> Ns, std::vector<int> Ts, uint32_t seed, int mode, int with_attn, int pos_mode) {  // QB
+    std::map<std::string, double> r;
+    {
+      nb::gil_scoped_release rel;
+      r = q4m::qb_onepass_check(Ns, Ts, seed, mode, with_attn, pos_mode);
+    }
+    nb::dict d;
+    for (auto& kv : r) d[kv.first.c_str()] = kv.second;
+    return d;
+  }, nb::arg("Ns"), nb::arg("Ts"), nb::arg("seed") = 1, nb::arg("mode") = 0, nb::arg("with_attn") = 1, nb::arg("pos_mode") = 0);
   m.def("lx_attn_check", [](int N, int T, uint32_t seed) {
     std::map<std::string, double> r;
     {
