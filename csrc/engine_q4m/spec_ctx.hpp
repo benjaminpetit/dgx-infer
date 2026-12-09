@@ -31,6 +31,7 @@ struct RowBufs {
   float* attn_part;
   int32_t* selL = nullptr;   // speed hunt (attention lanes): [ATTN_LANES][2052], one selection per lane
   float* partL = nullptr;    // [ATTN_LANES][ATTN_PART_ROW]
+  float* opws = nullptr;     // QS: one-pass select score workspace (qsa_onepass_ws_floats)
   bf16* rlog;
   int32_t* ids;
   float* wts;
@@ -50,7 +51,8 @@ inline RSeg rseg(const Linear& l, uint8_t epi, bf16* y, int ystride) {
   g.sc = static_cast<const uint8_t*>(l.scale.ptr);
   g.rows = l.N;
   g.fmt = l.fmt == WFmt::MXFP8 ? GFMT_MXFP8 : GFMT_BF16;
-  g.aq = l.fmt == WFmt::MXFP8 ? 1 : 0;
+  g.aq = (l.fmt == WFmt::MXFP8 && !l.a16) ? 1 : 0;
+  g.a16 = (l.fmt == WFmt::MXFP8 && l.a16) ? 1 : 0;
   g.epi = epi;
   g.y = y;
   g.ystride = ystride;

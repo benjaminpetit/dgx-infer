@@ -201,8 +201,8 @@ __device__ __forceinline__ void ld_pair(PairRegs& P, const uint8_t* w13e, const 
   }
 }
 
-template <bool BFE, int TT>
-__global__ void __launch_bounds__(256, BFE ? 1 : 2) rmoe_gate_up_kernel(const RMoeArgs a) {
+template <bool BFE, int TT, bool W4 = false>  // W4 (with BFE): the drafter's NVFP4 weight-only experts (W4A16, DQ)
+__global__ void __launch_bounds__(256, (BFE && !W4) ? 1 : 2) rmoe_gate_up_kernel(const RMoeArgs a) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   bf16* xf = reinterpret_cast<bf16*>(smem_raw);  // [TT][XPB]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -242,6 +242,39 @@ __global__ void __launch_bounds__(256, BFE ? 1 : 2) rmoe_gate_up_kernel(const RM
 #pragma unroll
         for (int j = 0; j < 16; ++j)
           xf[(size_t)t * XPB + pb(tid * 16 + j)] = __float2bfloat16_rn(__fmul_rn(e2m1_to_f32((packed[j >> 3] >> (4 * (j & 7))) & 15u), sa));
+      }
+      __syncthreads();
+      pdl_trigger();
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const PairRegs& P = R[k % 3];
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+          if (!((mask >> t) & 1u)) continue;
+          float ag = 0.f, au = 0.f;
+#pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            const int c = lane + 32 * q;
+            ag = dnb(P.g[q], P.sg[q], xf + (size_t)t * XPB + c * 40, ag);
+            au = dnb(P.u[q], P.su[q], xf + (size_t)t * XPB + c * 40, au);
+          }
+          const float g = bf16r(__fmul_rn(warp_sum(ag), alpha1)), uu = bf16r(__fmul_rn(warp_sum(au), alpha1));
+          if (lane == 0) hqb(a)[((size_t)t * NSL + a.u_slot[u * 8 + t]) * INTER + i0 + k] = __float2bfloat16_rn(__fmul_rn(siluf_(g), uu));
+        }
+        if (k == 0) ld_pair(R[0], w13e, s13e, i0 + 3, lane);
+      }
+    } else if constexpr (W4) {
+      // DQ: NVFP4 weight-only drafter experts (per-expert global scale qs[e * 4 + 1], block scales e4m3 per 16 k), bf16 activations
+      const float alpha1 = a.qs[e * 4 + 1];
+      const uint8_t* w13e = a.w13 + (size_t)e * (2 * INTER) * (H / 2);
+      const uint8_t* s13e = a.s13 + (size_t)e * (2 * INTER) * (H / 16);
+      PairRegs R[3];
+      ld_pair(R[0], w13e, s13e, i0 + 0, lane);
+      ld_pair(R[1], w13e, s13e, i0 + 1, lane);
+      ld_pair(R[2], w13e, s13e, i0 + 2, lane);
+      for (int idx = tid; idx < TT * (H / 8); idx += 256) {
+        const int t = idx / (H / 8), q = idx % (H / 8);
+        *reinterpret_cast<uint4*>(xf + (size_t)t * XPB + pb(q * 8)) = *reinterpret_cast<const uint4*>(a.bi + (size_t)t * H + q * 8);
       }
       __syncthreads();
       pdl_trigger();
@@ -466,7 +499,7 @@ size_t dn_smem(int T, int nwarp) {
 size_t dnbf_smem(int T) { return (size_t)T * NSL * HQB * sizeof(bf16) + 8 * 64 * sizeof(float); }
 int dn_threads(int T) { return T >= 5 ? 512 : 256; }
 
-template <int TT>
+template <int TT, bool A16 = false>  // A16: the drafter's NVFP4 weight-only experts (bf16 h, qs[e * 4 + 3] = the expert's global scale)
 __global__ void __launch_bounds__(512, 1) rmoe_down_nv_kernel(const RMoeArgs a) {
   extern __shared__ __align__(16) unsigned char smem_raw[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nthr = blockDim.x, nwarp = nthr >> 5;
@@ -523,7 +556,7 @@ __global__ void __launch_bounds__(512, 1) rmoe_down_nv_kernel(const RMoeArgs a) 
   if (tid < TT * 4) s_m[tid] = __fmul_rn(2.0f, sigmoidf_(__fdiv_rn(ldbf(a.inj + (tid >> 2) * 8 + (tid & 3)), 4.0f)));
   __syncthreads();  // s_gs is read by every thread of build_hs
   pdl_wait();
-  build_hs<false>(hsb, a, s_gs, TT, tid, nthr);
+  build_hs<A16>(hsb, a, s_gs, TT, tid, nthr);
   __syncthreads();
   pdl_trigger();
   const int mt = lane >> 2, ms = lane & 3;  // finish: lane = (row mt, stream ms)
@@ -674,83 +707,90 @@ int down_blocks(const void* k, int threads, size_t smem) {
   if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k, threads, smem) != cudaSuccess || nb < 1) nb = 1;
   return cache[key] = nb * sms();
 }
-template <int TT>
+template <int TT, bool A16>
 void launch_dn(const RMoeArgs& a, cudaStream_t s) {
   const int thr = dn_threads(TT);
   const size_t smem = dn_smem(TT, thr / 32);
-  launch_pdl(rmoe_down_nv_kernel<TT>, dim3(down_blocks((const void*)rmoe_down_nv_kernel<TT>, thr, smem)), dim3(thr), smem, s, a);
+  launch_pdl(rmoe_down_nv_kernel<TT, A16>, dim3(down_blocks((const void*)rmoe_down_nv_kernel<TT, A16>, thr, smem)), dim3(thr), smem, s, a);
+}
+template <bool A16>
+void launch_dn_t(const RMoeArgs& a, cudaStream_t s) {
+  switch (a.T) {
+    case 1: return launch_dn<1, A16>(a, s);
+    case 2: return launch_dn<2, A16>(a, s);
+    case 3: return launch_dn<3, A16>(a, s);
+    case 4: return launch_dn<4, A16>(a, s);
+    case 5: return launch_dn<5, A16>(a, s);
+    case 6: return launch_dn<6, A16>(a, s);
+    case 7: return launch_dn<7, A16>(a, s);
+    case 8: return launch_dn<8, A16>(a, s);
+  }
+  throw std::runtime_error("rmoe_down_combine: T must be 1..8");
 }
 }  // namespace
 
 void rmoe_topk(const RMoeArgs& a, cudaStream_t s) {
   launch_pdl(rmoe_topk_kernel, dim3(a.T), dim3(256), 0, s, a.rlog, a.ids, a.wts, a.T, a.u_exp, a.u_mask, a.u_slot, a.n_u);
 }
-template <bool BFE, int TT>
+template <bool BFE, int TT, bool W4 = false>
 void launch_gu(const RMoeArgs& a, cudaStream_t s) {
-  launch_pdl(rmoe_gate_up_kernel<BFE, TT>, dim3(TT * TOPK * 16 + 32), dim3(256), gu_smem(TT), s, a);
+  launch_pdl(rmoe_gate_up_kernel<BFE, TT, W4>, dim3(TT * TOPK * 16 + 32), dim3(256), gu_smem(TT), s, a);
 }
-template <bool BFE>
+template <bool BFE, bool W4 = false>
 void launch_gu_t(const RMoeArgs& a, cudaStream_t s) {
   switch (a.T) {
-    case 1: return launch_gu<BFE, 1>(a, s);
-    case 2: return launch_gu<BFE, 2>(a, s);
-    case 3: return launch_gu<BFE, 3>(a, s);
-    case 4: return launch_gu<BFE, 4>(a, s);
-    case 5: return launch_gu<BFE, 5>(a, s);
-    case 6: return launch_gu<BFE, 6>(a, s);
-    case 7: return launch_gu<BFE, 7>(a, s);
-    case 8: return launch_gu<BFE, 8>(a, s);
+    case 1: return launch_gu<BFE, 1, W4>(a, s);
+    case 2: return launch_gu<BFE, 2, W4>(a, s);
+    case 3: return launch_gu<BFE, 3, W4>(a, s);
+    case 4: return launch_gu<BFE, 4, W4>(a, s);
+    case 5: return launch_gu<BFE, 5, W4>(a, s);
+    case 6: return launch_gu<BFE, 6, W4>(a, s);
+    case 7: return launch_gu<BFE, 7, W4>(a, s);
+    case 8: return launch_gu<BFE, 8, W4>(a, s);
   }
   throw std::runtime_error("rmoe_gate_up: T must be 1..8");
 }
 void rmoe_gate_up(const RMoeArgs& a, cudaStream_t s) {
-  if (a.bf16_experts) launch_gu_t<true>(a, s);
+  if (a.bf16_experts && a.fp4_experts) launch_gu_t<true, true>(a, s);
+  else if (a.bf16_experts) launch_gu_t<true>(a, s);
   else launch_gu_t<false>(a, s);
 }
 void rmoe_down_combine(const RMoeArgs& a, cudaStream_t s) {
+  if (a.bf16_experts && a.fp4_experts) return launch_dn_t<true>(a, s);
   if (a.bf16_experts) {
     const size_t smem = dnbf_smem(a.T);
     launch_pdl(rmoe_down_bf_kernel, dim3(down_blocks((const void*)rmoe_down_bf_kernel, 256, smem)), dim3(256), smem, s, a);
     return;
   }
-  switch (a.T) {
-    case 1: return launch_dn<1>(a, s);
-    case 2: return launch_dn<2>(a, s);
-    case 3: return launch_dn<3>(a, s);
-    case 4: return launch_dn<4>(a, s);
-    case 5: return launch_dn<5>(a, s);
-    case 6: return launch_dn<6>(a, s);
-    case 7: return launch_dn<7>(a, s);
-    case 8: return launch_dn<8>(a, s);
-  }
-  throw std::runtime_error("rmoe_down_combine: T must be 1..8");
+  return launch_dn_t<false>(a, s);
 }
-template <bool BFE, int TT>
+template <bool BFE, int TT, bool W4>
 void warm_gu() {
-  set_smem(rmoe_gate_up_kernel<BFE, TT>, gu_smem(TT));
+  set_smem(rmoe_gate_up_kernel<BFE, TT, W4>, gu_smem(TT));
 }
-template <bool BFE>
+template <bool BFE, bool W4 = false>
 void warm_gu_t() {
-  warm_gu<BFE, 1>();
-  warm_gu<BFE, 2>();
-  warm_gu<BFE, 3>();
-  warm_gu<BFE, 4>();
-  warm_gu<BFE, 5>();
-  warm_gu<BFE, 6>();
-  warm_gu<BFE, 7>();
-  warm_gu<BFE, 8>();
+  warm_gu<BFE, 1, W4>();
+  warm_gu<BFE, 2, W4>();
+  warm_gu<BFE, 3, W4>();
+  warm_gu<BFE, 4, W4>();
+  warm_gu<BFE, 5, W4>();
+  warm_gu<BFE, 6, W4>();
+  warm_gu<BFE, 7, W4>();
+  warm_gu<BFE, 8, W4>();
 }
-template <int TT>
+template <int TT, bool A16 = false>
 void warm_dn() {
   const int thr = dn_threads(TT);
   const size_t smem = dn_smem(TT, thr / 32);
-  set_smem(rmoe_down_nv_kernel<TT>, smem);
-  down_blocks((const void*)rmoe_down_nv_kernel<TT>, thr, smem);  // the occupancy query is primed outside any stream capture
+  set_smem(rmoe_down_nv_kernel<TT, A16>, smem);
+  down_blocks((const void*)rmoe_down_nv_kernel<TT, A16>, thr, smem);  // the occupancy query is primed outside any stream capture
 }
 void rmoe_warm() {
   sms();
   warm_gu_t<false>();
   warm_gu_t<true>();
+  warm_gu_t<true, true>();
   warm_dn<1>();
   warm_dn<2>();
   warm_dn<3>();
@@ -759,8 +799,73 @@ void rmoe_warm() {
   warm_dn<6>();
   warm_dn<7>();
   warm_dn<8>();
+  warm_dn<1, true>();
+  warm_dn<2, true>();
+  warm_dn<3, true>();
+  warm_dn<4, true>();
+  warm_dn<5, true>();
+  warm_dn<6, true>();
+  warm_dn<7, true>();
+  warm_dn<8, true>();
   set_smem(rmoe_down_bf_kernel, dnbf_smem(TMAX));
   for (int T = 1; T <= TMAX; ++T) down_blocks((const void*)rmoe_down_bf_kernel, 256, dnbf_smem(T));
+}
+
+
+// ------------------------------------------------------------------------------------------------------------------------- DQ: drafter quantiser
+// BF16 [E][per_expert] -> NVFP4 weight-only (W4A16): codes u8 [E][per_expert / 2], e4m3 block scales per 16 k [E][per_expert / 16], one f32 global scale per
+// expert (gs = amax / (6 * 448); the dequantised value is e2m1 * e4m3(scale) * gs). Written once at load, for the drafter only (never the main model).
+__global__ void dq_amax_kernel(const bf16* w, long per_expert, unsigned* amax_bits) {
+  const int e = blockIdx.y;
+  float am = 0.f;
+  const bf16* we = w + (size_t)e * per_expert;
+  for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < per_expert; i += (long)gridDim.x * blockDim.x) am = fmaxf(am, fabsf(__bfloat162float(we[i])));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+  if ((threadIdx.x & 31) == 0) atomicMax(amax_bits + e, __float_as_uint(am));  // non-negative floats order as their bits
+}
+__global__ void dq_fp4_kernel(const bf16* w, long per_expert, const unsigned* amax_bits, uint8_t* q, uint8_t* sc, float* gs_out, int gs_slot) {
+  const int e = blockIdx.y;
+  const float gs = fmaxf(__uint_as_float(amax_bits[e]) / (6.f * 448.f), 1e-30f);
+  if (blockIdx.x == 0 && threadIdx.x == 0) gs_out[e * 4 + gs_slot] = gs;
+  const long ng = per_expert / 16;
+  for (long g = (long)blockIdx.x * blockDim.x + threadIdx.x; g < ng; g += (long)gridDim.x * blockDim.x) {
+    const bf16* src = w + (size_t)e * per_expert + g * 16;
+    float v[16];
+    float am = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      v[i] = __bfloat162float(src[i]);
+      am = fmaxf(am, fabsf(v[i]));
+    }
+    const uint8_t sb = (uint8_t)__nv_cvt_float_to_fp8(am / 6.f / gs, __NV_SATFINITE, __NV_E4M3);
+    const float sdec = e4m3_to_f32(sb) * gs;
+    const float inv = sdec > 0.f ? 1.f / sdec : 0.f;
+    uint32_t lo = 0, hi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float x0 = fminf(fmaxf(v[2 * i] * inv, -6.f), 6.f), x1 = fminf(fmaxf(v[2 * i + 1] * inv, -6.f), 6.f);
+      const uint32_t byte = e2m1_code_rne(x0) | (e2m1_code_rne(x1) << 4);
+      if (i < 4) lo |= byte << (8 * i);
+      else hi |= byte << (8 * (i - 4));
+    }
+    const size_t o = (size_t)e * (per_expert / 2) + g * 8;
+    *reinterpret_cast<uint2*>(q + o) = make_uint2(lo, hi);
+    sc[(size_t)e * ng + g] = sb;
+  }
+}
+void rmoe_quant_fp4(const bf16* w, int E, long per_expert, uint8_t* q, uint8_t* sc, float* gs_out, int gs_slot, cudaStream_t s) {
+  unsigned* amax = nullptr;
+  if (cudaMalloc(&amax, E * sizeof(unsigned)) != cudaSuccess) throw std::runtime_error("rmoe_quant_fp4: alloc");
+  if (cudaMemsetAsync(amax, 0, E * sizeof(unsigned), s) != cudaSuccess) {
+    cudaFree(amax);
+    throw std::runtime_error("rmoe_quant_fp4: memset");
+  }
+  dq_amax_kernel<<<dim3(64, E), 256, 0, s>>>(w, per_expert, amax);
+  dq_fp4_kernel<<<dim3(256, E), 256, 0, s>>>(w, per_expert, amax, q, sc, gs_out, gs_slot);
+  cudaStreamSynchronize(s);
+  cudaFree(amax);
+  if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("rmoe_quant_fp4: kernel failed");
 }
 
 }  // namespace q4m

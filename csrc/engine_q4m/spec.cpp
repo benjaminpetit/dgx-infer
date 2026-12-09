@@ -20,6 +20,7 @@
 #include "engine_q4m/spec_ctx.hpp"
 
 #include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload
+#include "engine_q4m/dflash_q4m.hpp"      // DQ: df_quantize
 
 namespace q4m {
 namespace {
@@ -134,6 +135,7 @@ void Engine::spec_alloc() {
     B.attn_part = S.take<float>(ATTN_PART_ROW);
     B.selL = S.take<int32_t>((size_t)ATTN_LANES * 2052);
     B.partL = S.take<float>((size_t)ATTN_LANES * ATTN_PART_ROW);
+    B.opws = S.take<float>(qsa_onepass_ws_floats(cfg_.max_seq));  // QS
     B.rlog = S.take<bf16>((size_t)TMAX * 264);
     B.ids = S.take<int32_t>((size_t)TMAX * 8);
     B.wts = S.take<float>((size_t)TMAX * 8);
@@ -299,9 +301,10 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     p.x = B.bi;
     p.xstride = 2048;
     p.nseg = 4;
-    p.seg[0] = rseg(q.q, EPI_STORE, B.qg, NQ * HD * 2);
-    p.seg[1] = rseg(q.k, EPI_STORE, B.kk, NKV * HD);
-    p.seg[2] = rseg(q.v, EPI_STORE, B.vv, NKV * HD);
+    const bool d8 = mtp && dq_.dense8;  // DQ: the drafter's W8A16 attention projections
+    p.seg[0] = rseg(d8 ? dq_.q : q.q, EPI_STORE, B.qg, NQ * HD * 2);
+    p.seg[1] = rseg(d8 ? dq_.k : q.k, EPI_STORE, B.kk, NKV * HD);
+    p.seg[2] = rseg(d8 ? dq_.v : q.v, EPI_STORE, B.vv, NKV * HD);
     p.seg[3] = rseg(q.idx, EPI_STORE, B.iq, (IDX_H + 1) * IDX_D);
     rfinish(p);
     rgemv(p, s);
@@ -340,7 +343,20 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
       aa.vs = fp8 ? q.v_scale : 1.0f;
       aa.ao = B.ao + (size_t)t * NQ * HD;
     };
-    if (attn_lanes_ && T >= 2 && T <= ATTN_LANES && !sel_needs_long()) {
+    if (qsa_onepass_on() && T >= 1 && T <= ATTN_LANES) {
+      // QS (DGXI_QSA_ONEPASS=1): the preps in stream order, then ONE score pass over the compressed keys for all T rows + the exact select, then the lane attention.
+      // Per row bitwise the per-row path (docs/qwen4_results.md QS). Works in both graph variants (no long-select kernels).
+      AttnLanes al{};
+      SelArgs unused{};
+      for (int t = 0; t < T; ++t) {
+        AttnPrepArgs ap;
+        row_args(t, B.selL + (size_t)t * 2052, B.partL + (size_t)t * ATTN_PART_ROW, ap, unused, al.a[t]);
+        attn_prep(ap, s);
+      }
+      al.n = T;
+      qsa_select_onepass(QsOnePass{ctl, B.iqq, ck, B.selL, B.opws, qsa_onepass_ld(cfg_.max_seq), T, cfg_.max_seq}, s);
+      attn_decode_lanes(al, s);
+    } else if (attn_lanes_ && T >= 2 && T <= ATTN_LANES && !sel_needs_long()) {
       // Speed hunt (attention lanes): the T prep launches stay in stream order (row t's compressed key reads the raw keys of the rows before it); select / split /
       // combine of row t read only cache rows and compressed blocks at or below position t, which the later preps do not write, so the T rows share one launch per
       // phase after the last prep (lane = row, own selection / partial scratch). Per row bitwise the per-row launches below. Short-select variant only.
@@ -375,7 +391,7 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
       o.xq = B.oq;
     }
     o.nseg = 1;
-    o.seg[0] = rseg(q.o, EPI_COMBINE, B.attn_out, H);
+    o.seg[0] = rseg(d8 ? dq_.o : q.o, EPI_COMBINE, B.attn_out, H);
     rfinish(o);
     o.Xres = Xin;
     o.inj = B.inj_a;
@@ -423,6 +439,13 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     ma.w2 = m.w2.as<uint8_t>();
     ma.s2 = m.s2.as<uint8_t>();
     ma.qs = f.qs[L].as<float>();
+  } else if (dq_.exp4) {  // DQ: NVFP4 weight-only drafter experts
+    ma.fp4_experts = true;
+    ma.w13 = dq_.w13.as<uint8_t>();
+    ma.s13 = dq_.s13.as<uint8_t>();
+    ma.w2 = dq_.w2.as<uint8_t>();
+    ma.s2 = dq_.s2.as<uint8_t>();
+    ma.qs = dq_.qs.as<float>();
   } else {
     ma.g_up = m.mtp_gate_up.as<bf16>();
     ma.g_down = m.mtp_down.as<bf16>();
@@ -460,7 +483,7 @@ void Engine::spec_launch_mtp_rows(int T, const bf16* hid, const FastCtl* ctl, bf
   e.x = B.e1;
   e.xstride = 2048;
   e.nseg = 1;
-  e.seg[0] = rseg(mw.fc_embedding, EPI_STORE, B.ee, H);
+  e.seg[0] = rseg(dq_.dense8 ? dq_.fc_e : mw.fc_embedding, EPI_STORE, B.ee, H);
   rfinish(e);
   rgemv(e, s);
   for (int st = 0; st < 4; ++st) {
@@ -471,7 +494,7 @@ void Engine::spec_launch_mtp_rows(int T, const bf16* hid, const FastCtl* ctl, bf
     h.x = B.h1 + st * H;
     h.xstride = H4;
     h.nseg = 1;
-    h.seg[0] = rseg(mw.fc_hidden, EPI_STORE, B.hh + st * H, H4);
+    h.seg[0] = rseg(dq_.dense8 ? dq_.fc_h : mw.fc_hidden, EPI_STORE, B.hh + st * H, H4);
     rfinish(h);
     rgemv(h, s);
   }
@@ -612,7 +635,7 @@ void Engine::spec_launch_verify(int T) {
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogits, VOCAB);
   lh.seg[0].rows = S.nd;  // draft vocabulary: the first S.nd rows of the lm_head, or of its ordered copy (set_draft_order)
-  if (dv_on(S.nd)) lh.seg[0].w = dv_rows(S.nd);
+  if (dv_on(S.nd)) dq_head_seg(lh.seg[0], S.nd, false);
   rfinish(lh);
   rgemv(lh, s);
   if (spec_m1_on(S)) {
@@ -651,7 +674,7 @@ void Engine::spec_launch_chain(int) {
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogits, VOCAB);
   lh.seg[0].rows = S.nd;  // draft vocabulary: the first S.nd rows of the lm_head, or of its ordered copy (set_draft_order)
-  if (dv_on(S.nd)) lh.seg[0].w = dv_rows(S.nd);
+  if (dv_on(S.nd)) dq_head_seg(lh.seg[0], S.nd, false);
   rfinish(lh);
   rgemv(lh, s);
   if (spec_m1_on(S)) {
@@ -681,6 +704,7 @@ void Engine::spec_run_graph(int key, bool graph, void (Engine::*launch)(int), in
     return;
   }
   if (scr_cur_) key |= 1 << 15;  // SH2: the screened-head variant of the graph
+  if (qsa_onepass_on()) key |= 1 << 22;  // QS: the one-pass select variant of the graph (keys stay below 2^22)
   if (S.gpdl != f.pdl || S.gfp8 != kv_fp8_ || S.gnd != S.nd) {
     for (auto& kv : S.graphs) cudaGraphExecDestroy(kv.second);
     S.graphs.clear();
@@ -1458,6 +1482,89 @@ SampDev make_sampdev(const Engine::SamplingParams& sp, int v_valid, int flags_ex
 
 void Engine::set_vocab_valid(int v) { vocab_valid_ = std::max(1, std::min(v, VOCAB)); }
 
+// ---------------------------------------------------------------------------------------------------------------------------------- DQ
+// Drafter weight compression. Everything here changes proposals only (the target verifies every token), and only the MTP / DFlash drafter copies: the main model
+// is untouched. The BF16 originals stay (prefill's fast MTP path, the reference path and the escape hatch read them).
+namespace {
+bool dq_env(const char* n) {
+  const char* e = std::getenv(n);
+  return e && *e && std::string(e) != "0";
+}
+Linear dq_fp8_linear(const DeviceBuffer& w, int N, int K) {
+  Linear l;
+  l.fmt = WFmt::MXFP8;
+  l.a16 = true;
+  l.N = N;
+  l.K = K;
+  l.w = DeviceBuffer::alloc((size_t)N * K);
+  l.scale = DeviceBuffer::alloc((size_t)N * (K / 32));
+  df_quantize(w.as<bf16>(), N, K, l.w.as<uint8_t>(), l.scale.as<uint8_t>(), 0);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaDeviceSynchronize());
+  return l;
+}
+}  // namespace
+
+void Engine::dq_init() {
+  dq_head_mtp_ = dq_env("DGXI_MTP_HEAD_FP8");
+  dq_head_df_ = dq_env("DGXI_DF_HEAD_FP8");  // both read before the early return: the DFlash head switch must not depend on the MTP being loaded
+  if (!w_.mtp.loaded) return;
+  DevMemTag tag("q4m.dq");
+  const MtpW& mw = w_.mtp;
+  const MoeW& m = mw.layer.moe;
+  if (dq_env("DGXI_MTP_DENSE_FP8")) {
+    const QsaW& q = mw.layer.qsa;
+    if (q.q.fmt != WFmt::BF16 || mw.fc_embedding.fmt != WFmt::BF16) throw std::runtime_error("DGXI_MTP_DENSE_FP8: the drafter's dense weights are expected in BF16");
+    dq_.fc_e = dq_fp8_linear(mw.fc_embedding.w, mw.fc_embedding.N, mw.fc_embedding.K);
+    dq_.fc_h = dq_fp8_linear(mw.fc_hidden.w, mw.fc_hidden.N, mw.fc_hidden.K);
+    dq_.q = dq_fp8_linear(q.q.w, q.q.N, q.q.K);
+    dq_.k = dq_fp8_linear(q.k.w, q.k.N, q.k.K);
+    dq_.v = dq_fp8_linear(q.v.w, q.v.N, q.v.K);
+    dq_.o = dq_fp8_linear(q.o.w, q.o.N, q.o.K);
+    dq_.dense8 = true;
+  }
+  if (dq_env("DGXI_MTP_EXP_FP4") && m.mtp_gate_up.ptr) {
+    const int E = NE;
+    dq_.w13 = DeviceBuffer::alloc((size_t)E * 1024 * 1024);
+    dq_.s13 = DeviceBuffer::alloc((size_t)E * 1024 * 128);
+    dq_.w2 = DeviceBuffer::alloc((size_t)E * 2048 * 256);
+    dq_.s2 = DeviceBuffer::alloc((size_t)E * 2048 * 32);
+    dq_.qs = DeviceBuffer::alloc((size_t)E * 4 * 4);
+    CUDA_CHECK(cudaMemset(dq_.qs.ptr, 0, dq_.qs.bytes));
+    rmoe_quant_fp4(m.mtp_gate_up.as<bf16>(), E, 1024L * 2048, dq_.w13.as<uint8_t>(), dq_.s13.as<uint8_t>(), dq_.qs.as<float>(), 1, 0);
+    rmoe_quant_fp4(m.mtp_down.as<bf16>(), E, 2048L * 512, dq_.w2.as<uint8_t>(), dq_.s2.as<uint8_t>(), dq_.qs.as<float>(), 3, 0);
+    dq_.exp4 = true;
+  }
+  if (dq_.dense8 || dq_.exp4 || dq_head_mtp_ || dq_head_df_)
+    std::fprintf(stderr, "dgxi: DQ drafter compression: mtp dense fp8=%d experts fp4=%d mtp head fp8=%d dflash head fp8=%d\n", (int)dq_.dense8, (int)dq_.exp4, (int)dq_head_mtp_,
+                 (int)dq_head_df_);
+}
+
+// e4m3 + ue8m0 copy of the ordered draft rows (built by set_draft_order when a head switch is on)
+void Engine::dq_head_build() {
+  dv_q_ = DeviceBuffer();
+  dv_s_ = DeviceBuffer();
+  if (!(dq_head_mtp_ || dq_head_df_) || dv_ids_.empty()) return;
+  const long M = (long)dv_ids_.size();
+  dv_q_ = DeviceBuffer::alloc((size_t)M * H);
+  dv_s_ = DeviceBuffer::alloc((size_t)M * (H / 32));
+  df_quantize(dv_w_.as<bf16>(), M, H, dv_q_.as<uint8_t>(), dv_s_.as<uint8_t>(), 0);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+void Engine::dq_head_seg(RSeg& g, int nd, bool df) const {
+  if ((df ? dq_head_df_ : dq_head_mtp_) && dv_q_.ptr) {
+    g.w = static_cast<const uint8_t*>(dv_q_.ptr);
+    g.sc = static_cast<const uint8_t*>(dv_s_.ptr);
+    g.fmt = GFMT_MXFP8;
+    g.aq = 0;
+    g.a16 = 1;
+  } else {
+    g.w = dv_rows(nd);
+  }
+}
+
 void Engine::set_draft_order(const std::vector<int32_t>& ids) {
   if (spec_ && spec_->active) throw std::runtime_error("set_draft_order: a speculation is active");
   if (!slots_.empty()) throw std::runtime_error("set_draft_order: call it before slots_init (the slots keep captured graphs)");
@@ -1478,6 +1585,8 @@ void Engine::set_draft_order(const std::vector<int32_t>& ids) {
   bgraphs_.clear();
   dv_ids_.clear();
   dv_w_ = DeviceBuffer();
+  dv_q_ = DeviceBuffer();  // DQ: the FP8 copy goes with the BF16 one (set_draft_order({}) frees both)
+  dv_s_ = DeviceBuffer();
   dv_map_ = DeviceBuffer();
   if (ids.empty()) return;
   const size_t M = ids.size();
@@ -1488,6 +1597,7 @@ void Engine::set_draft_order(const std::vector<int32_t>& ids) {
   gather_rows(w_.lm_head.w.as<bf16>(), static_cast<const int32_t*>(dv_map_.ptr), (int)M, dv_w_.as<bf16>(), nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   dv_ids_ = ids;
+  dq_head_build();
 }
 
 void Engine::samp_setup(const SamplingParams& sp, const std::vector<int64_t>& prompt) {

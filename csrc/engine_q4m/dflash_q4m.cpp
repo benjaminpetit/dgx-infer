@@ -21,6 +21,7 @@
 
 #include "engine_q4m/dflash_policy.hpp"  // A2
 #include "engine_q4m/dflash_q4m.hpp"
+#include "engine_q4m/spec.hpp"  // DQ: rmoe_quant_fp4
 #include "engine_q4m/dflash_sample.hpp"  // S3
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/screen_head.hpp"  // SH2
@@ -185,6 +186,19 @@ void Engine::df_load(const std::string& dir) {
     D.keep.push_back(std::move(s_));
     return keep(std::move(q));
   };
+  const char* fp4_env = std::getenv("DGXI_DF_MLP_FP4");
+  const bool fp4 = fp4_env && *fp4_env && std::string(fp4_env) != "0";
+  auto fp4q = [&](DeviceBuffer&& b, long N, int K, const uint8_t** w, const uint8_t** sc, float* gs) {
+    DeviceBuffer q = DeviceBuffer::alloc((size_t)N * K / 2), s_ = DeviceBuffer::alloc((size_t)N * K / 16), g = DeviceBuffer::alloc(16);
+    rmoe_quant_fp4(b.as<bf16>(), 1, N * (long)K, q.as<uint8_t>(), s_.as<uint8_t>(), g.as<float>(), 0, 0);
+    CUDA_CHECK(cudaMemcpy(gs, g.ptr, 4, cudaMemcpyDeviceToHost));
+    b.reset();
+    *w = q.as<uint8_t>();
+    *sc = s_.as<uint8_t>();
+    D.keep.push_back(std::move(q));
+    D.keep.push_back(std::move(s_));
+    D.keep.push_back(std::move(g));
+  };
   D.w.fc = big(up(f, "fc.weight", {Hh, DF_KTAP}), Hh, DF_KTAP, &D.w.sfc);
   D.w.hidden_norm = keep(up(f, "hidden_norm.weight", {Hh}));
   D.w.norm = keep(up(f, "norm.weight", {Hh}));
@@ -211,8 +225,15 @@ void Engine::df_load(const std::string& dir) {
     const size_t gb = (size_t)DF_INTER * Hh * 2;
     CUDA_CHECK(cudaMemcpy(gu.as<uint8_t>(), f.get(p + "mlp.gate_proj.weight", gb, {DF_INTER, Hh}), gb, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(gu.as<uint8_t>() + gb, f.get(p + "mlp.up_proj.weight", gb, {DF_INTER, Hh}), gb, cudaMemcpyHostToDevice));
-    L.wgu = big(std::move(gu), 2 * DF_INTER, DF_H, &L.sgu);
-    L.wdown = big(up(f, p + "mlp.down_proj.weight", {Hh, DF_INTER}), Hh, DF_INTER, &L.sdown);
+    if (fp4) {  // DQ (DGXI_DF_MLP_FP4): the MLP matrices NVFP4 weight-only (gate / up and down; the rest stays W8A16)
+      fp4q(std::move(gu), 2 * DF_INTER, DF_H, &L.fgu, &L.fsgu, &L.gsgu);
+      fp4q(up(f, p + "mlp.down_proj.weight", {Hh, DF_INTER}), Hh, DF_INTER, &L.fdown, &L.fsdown, &L.gsdown);
+      L.wgu = L.wdown = nullptr;
+      L.sgu = L.sdown = nullptr;
+    } else {
+      L.wgu = big(std::move(gu), 2 * DF_INTER, DF_H, &L.sgu);
+      L.wdown = big(up(f, p + "mlp.down_proj.weight", {Hh, DF_INTER}), Hh, DF_INTER, &L.sdown);
+    }
     L.attn_kp = keep(up(f, p + "attention_conv.kernel_projection.weight", {512, Hh}));
     L.mlp_kp = keep(up(f, p + "mlp_conv.kernel_projection.weight", {512, Hh}));
     L.attn_base = keep(up(f, p + "attention_conv.base_kernel", {2, 2, Hh}));
@@ -542,16 +563,20 @@ void Engine::df_query(int k) {
     g.ys = 512;
     df_gemv(g, s);
     if (!(D.skip & 32)) df_conv(D.hn2, D.coef2, L.mlp_base, 0, D.hm, nq, s);
-    g.w = L.wgu;
+    g.w = L.fgu ? reinterpret_cast<const bf16*>(L.fgu) : L.wgu;
     g.sc = L.sgu;
+    g.sc4 = L.fsgu;
+    g.gs = L.gsgu;
     g.N = 2 * DF_INTER;
     g.x[0] = D.hm;
     g.y = D.gu;
     g.ys = 2 * DF_INTER;
     df_gemv(g, s);
     DfGemvArgs dw;
-    dw.w = L.wdown;
+    dw.w = L.fdown ? reinterpret_cast<const bf16*>(L.fdown) : L.wdown;
     dw.sc = L.sdown;
+    dw.sc4 = L.fsdown;
+    dw.gs = L.gsdown;
     dw.N = DF_H;
     dw.K = DF_INTER;
     dw.M = nq;
@@ -577,7 +602,7 @@ void Engine::df_query(int k) {
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, D.dflog, nd);
   lh.seg[0].rows = nd;
-  if (dv_on(nd)) lh.seg[0].w = dv_rows(nd);
+  if (dv_on(nd)) dq_head_seg(lh.seg[0], nd, true);
   rfinish(lh);
   rgemv(lh, s);
   const int nch = (nd + DF_TOPCH - 1) / DF_TOPCH;
@@ -1062,6 +1087,7 @@ Engine::DfSeamOut Engine::df_test_draft(const uint16_t* taps, int n, int pos0, i
 }
 
 void Engine::df_set_skip(int mask) {
+  if (mask < 0 || mask > 63) throw std::runtime_error("df_set_skip: mask 0..63");  // QS: skip * 65536 must never reach graph-key bit 22
   df_ensure();
   df_->skip = mask;
 }

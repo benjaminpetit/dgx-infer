@@ -138,6 +138,62 @@ __global__ void __launch_bounds__(128) df_gemv_fp8_kernel(const DfGemvArgs a) {
   }
 }
 
+// DQ: W4A16 (NVFP4 weight-only: e2m1 codes, e4m3 scale per 16 k, one global scale), bf16 activations; one warp per output row, 32 weights (16 B) per lane and chunk
+template <int TR>
+__global__ void __launch_bounds__(128) df_gemv_fp4_kernel(const DfGemvArgs a) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int n = blockIdx.y * 4 + warp;
+  const int m0 = blockIdx.x * TR;
+  const int nch = a.K >> 10;  // 32-k chunks per lane (<= 6)
+  const bool valid = n < a.N;
+  const uint8_t* wrow = reinterpret_cast<const uint8_t*>(a.w) + (size_t)(valid ? n : 0) * (a.K >> 1);
+  const uint8_t* srow = a.sc4 + (size_t)(valid ? n : 0) * (a.K >> 4);
+  uint4 wc[6];
+  uint32_t sc[6];
+#pragma unroll
+  for (int u = 0; u < 6; ++u) {
+    const bool ok = valid && u < nch;
+    wc[u] = ok ? ldg16(wrow + (size_t)(lane + 32 * u) * 16) : make_uint4(0, 0, 0, 0);
+    sc[u] = ok ? ldg_u16(srow + (size_t)(lane + 32 * u) * 2) : 0u;
+  }
+  pdl_wait();
+  float acc[TR];
+#pragma unroll
+  for (int t = 0; t < TR; ++t) acc[t] = 0.f;
+#pragma unroll
+  for (int u = 0; u < 6; ++u) {
+    if (u >= nch) break;
+    const int kk = (lane + 32 * u) * 32;
+    const float s2[2] = {e4m3_to_f32((uint8_t)(sc[u] & 0xff)), e4m3_to_f32((uint8_t)(sc[u] >> 8))};
+    const uint32_t words[4] = {wc[u].x, wc[u].y, wc[u].z, wc[u].w};
+    float wf[32];
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi)
+#pragma unroll
+      for (int j = 0; j < 8; ++j) wf[8 * wi + j] = e2m1_fast((words[wi] >> (4 * j)) & 15u) * s2[wi >> 1];
+    const int sg = kk / a.kseg;
+    const int ko = kk - sg * a.kseg;
+#pragma unroll
+    for (int t = 0; t < TR; ++t) {
+      if (m0 + t < a.M) {
+        const size_t off = (size_t)(m0 + t) * a.xs + ko;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+          float xf[8];
+          bf16x8_to_f32(*reinterpret_cast<const uint4*>(a.x[sg] + off + 8 * h), xf);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[t] = fmaf(xf[j], wf[8 * h + j], acc[t]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < TR; ++t) {
+    const float sm = warp_sum(acc[t]) * a.gs;
+    if (lane == 0 && valid && m0 + t < a.M) a.y[(size_t)(m0 + t) * a.ys + n] = f2b_(sm);
+  }
+}
+
 // K1.1: SwiGLU once per input element (was: recomputed by every output-row warp inside the down GEMV). In place: h[j] = bf16(silu(g[j]) * u[j]) overwrites the
 // gate half of each [gate | up] row; the expression is the one of the GEMV prologue (bitwise the same x fed to the same fma chain).
 __global__ void __launch_bounds__(256) df_swiglu_kernel(bf16* gu, int rows) {
@@ -613,6 +669,12 @@ __global__ void df_tapcopy_kernel(const bf16* bi, int T, int pos0, int tap, bf16
 // ------------------------------------------------------------------------------------------------------------------ launchers
 void df_gemv(const DfGemvArgs& a, cudaStream_t s) {
   if (a.K % 256 != 0 || a.kseg <= 0 || a.kseg % 8 != 0) throw std::runtime_error("df_gemv: bad K / kseg");
+  if (a.sc4) {
+    if (a.K % 1024 != 0 || a.K > 6144 || a.kseg % 32 != 0) throw std::runtime_error("df_gemv: fp4 needs K % 1024 == 0, K <= 6144, kseg % 32 == 0");
+    if (a.M <= 4) launch_pdl(df_gemv_fp4_kernel<4>, dim3((a.M + 3) / 4, (a.N + 3) / 4), dim3(128), 0, s, a);
+    else launch_pdl(df_gemv_fp4_kernel<8>, dim3((a.M + 7) / 8, (a.N + 3) / 4), dim3(128), 0, s, a);
+    return;
+  }
   if (a.sc) {
     if (a.K % 512 != 0) throw std::runtime_error("df_gemv: fp8 needs K % 512 == 0");
     if (a.M <= 4) launch_pdl(df_gemv_fp8_kernel<4>, dim3((a.M + 3) / 4, (a.N + 3) / 4), dim3(128), 0, s, a);

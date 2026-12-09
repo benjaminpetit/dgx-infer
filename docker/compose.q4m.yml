@@ -38,7 +38,9 @@ services:
     ipc: host
     ulimits: {memlock: -1}
     volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil-mtp1207}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro", "${DGXI_DFLASH_DIR:-${HOME}/models/qwen4-dflash2}:/dflash:ro"]
-    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}", "DGXI_MTP_EXP_FP4=${DGXI_MTP_EXP_FP4:-1}", "DGXI_MTP_DENSE_FP8=${DGXI_MTP_DENSE_FP8:-1}", "DGXI_MTP_HEAD_FP8=${DGXI_MTP_HEAD_FP8:-1}", "DGXI_QSA_ONEPASS=${DGXI_QSA_ONEPASS:-1}"]
+    # DQ (docs/qwen4_results.md "DQ"): MTP drafter weights compressed at load (experts NVFP4 W4A16, attention / fc / draft head FP8 W8A16); drafter-only, the target verifies every token (exact); -1.8 ms per K = 2 cycle, +4 .. 9 % tok/s. 0 turns each off. DGXI_DF_HEAD_FP8 / DGXI_DF_MLP_FP4 (DFlash drafter) stay off.
+    # QS (docs/qwen4_results.md "QS"): one-pass QSA select for the verify rows; bitwise exact; +3 % at 30K, +6 % at 100K, +16 % at 250K context. The C++ default is OFF; DGXI_QSA_ONEPASS=0 turns it off here.
     # PLD2 (docs/qwen4_results.md "PLD2"): prompt lookup for sampled requests on the MTP (L >= 8, m <= 7; exact; solo edit-heavy +4-9 %, long agent turns ~+5 %); DGXI_PLD_MTP=0 turns it off.
     # PLD (docs/qwen4_results.md "PLD1"): greedy prompt-lookup drafting on top of DFlash, greedy (temperature 0) DFlash requests only; sampled requests stay on the MTP. The C++ default is OFF; DGXI_PLD=0 turns it off here.
     # LX: --max-seq up to 1,048,576 is allowed by the launcher (docs/qwen4_results.md "LX"; 524288 is what is served). server.launch_q4m raises the shared --max-seq cap (262144) for this model. arena_mib 1024

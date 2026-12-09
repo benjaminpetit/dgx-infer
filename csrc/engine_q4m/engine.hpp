@@ -14,6 +14,7 @@
 #include "engine_q4m/weights.hpp"
 
 namespace q4m {
+struct RSeg;  // spec.hpp (DQ)
 
 struct FastCtl;  // fast.hpp (Q5 declarations below only name pointers to it)
 struct SpecDev;  // spec.hpp
@@ -231,6 +232,7 @@ class Engine {
   // proposals change; the verify (and so the output) is exact either way. Call before the first speculative cycle (it drops the captured graphs). Empty = off.
   void set_draft_order(const std::vector<int32_t>& ids);
   int draft_order_size() const { return (int)dv_ids_.size(); }
+  void set_qsa_onepass(bool on);  // QS: one-pass QSA select for the verify rows of one sequence (env DGXI_QSA_ONEPASS=1 at start); does not drop graphs (bit-22 graph keys keep the two variants apart)
   void set_attn_lanes(bool on);  // speed hunt: attention lanes in the batched cycle (default on); per row bitwise either way; drops the batched graphs
   void spec_sampler_test(const SamplingParams& sp, const uint16_t* logits, int R, const int32_t* counts, const uint32_t* pbits, const int32_t* vtok, int pos,
                          std::vector<float>& p, std::vector<float>& pacc, std::vector<int32_t>& res, std::vector<int32_t>& full, int flags);
@@ -350,6 +352,19 @@ class Engine {
   std::shared_ptr<SpecCtx> spec_;
   bool snap_taken_ = false;
   int vocab_valid_ = 248320;  // ids >= vocab_valid_ are never sampled
+  // ---- DQ: drafter weight compression (spec.cpp dq_init). Proposal-only: the target verifies every token. Env switches, all default off:
+  // DGXI_MTP_EXP_FP4 (MTP routed experts NVFP4 W4A16), DGXI_MTP_DENSE_FP8 (MTP attention q/k/v/o + fc_embedding / fc_hidden W8A16),
+  // DGXI_MTP_HEAD_FP8 (MTP draft head over the ordered draft vocabulary), DGXI_DF_HEAD_FP8 (DFlash draft head), DGXI_DF_MLP_FP4 (DFlash drafter MLP).
+  struct DqW {
+    bool exp4 = false, dense8 = false;
+    Linear fc_e, fc_h, q, k, v, o;
+    DeviceBuffer w13, s13, w2, s2, qs;
+  } dq_;
+  bool dq_head_mtp_ = false, dq_head_df_ = false;
+  DeviceBuffer dv_q_, dv_s_;  // DQ: e4m3 [M][H] + ue8m0 [M][H / 32] copy of dv_w_
+  void dq_init();
+  void dq_head_build();
+  void dq_head_seg(RSeg& g, int nd, bool df) const;
   DeviceBuffer dv_w_, dv_map_;    // speed hunt: bf16 [M][H] gathered lm_head rows, i32 [M] position -> token id
   std::vector<int32_t> dv_ids_;
   bool dv_on(int nd) const { return !dv_ids_.empty() && nd <= (int)dv_ids_.size(); }

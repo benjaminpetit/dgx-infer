@@ -222,4 +222,103 @@ std::map<std::string, double> lx_attn_check(int N, int T, uint32_t seed) {
   r["max_abs"] = wb;
   return r;
 }
+// QS gate: the one-pass select (T <= 8 rows at positions N - T .. N - 1, one score pass + exact select) against the T = 1 qsa_select row by row, BITWISE on the whole
+// [T][2052] selection rows, and (with_attn) the lane attention on the one-pass rows against the single-row attention on the old rows, bitwise on the bf16 outputs.
+// mode as lx_select_check (0 random, 1 ties {-1,0,1}, 2 constant). Returns the count of differing rows / output words.
+__global__ void qs_set_ctl(FastCtl* c, int pos0, int T) {
+  const int t = threadIdx.x;
+  if (t < T) {
+    c[t].tok = 0;
+    c[t].pos = pos0 + t;
+    c[t].step = 0;
+    c[t].pad = 0;
+  }
+}
+std::map<std::string, double> qs_onepass_check(int N, int T, uint32_t seed, int mode, int with_attn) {
+  if (N < 8 || T < 1 || T > 8) throw std::runtime_error("qs_onepass_check: N >= 8, 1 <= T <= 8");
+  const int pos0 = N - T, nb = N / 4 + 1, max_seq = N + 64;
+  DeviceBuffer iq = DeviceBuffer::alloc((size_t)T * 512 * 2), ck = DeviceBuffer::alloc((size_t)nb * 128 * 2);
+  const float sg = mode == 0 ? 1.0f : 0.25f;
+  fill(iq.as<bf16>(), (size_t)T * 512, seed * 7 + 1, mode, sg);
+  fill(ck.as<bf16>(), (size_t)nb * 128, seed * 7 + 2, mode, sg);
+  DeviceBuffer ctl = DeviceBuffer::alloc(sizeof(FastCtl) * 8);
+  qs_set_ctl<<<1, 32>>>(ctl.as<FastCtl>(), pos0, T);
+  DeviceBuffer ws;
+  if (max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB) ws = DeviceBuffer::alloc(pf_dec_ws_bytes(max_seq));
+  DeviceBuffer selA = DeviceBuffer::alloc((size_t)T * 2052 * 4), selB = DeviceBuffer::alloc((size_t)T * 2052 * 4);
+  DeviceBuffer ows = DeviceBuffer::alloc(qsa_onepass_ws_floats(max_seq) * 4);
+  CUDA_CHECK(cudaMemset(selA.ptr, 0xff, selA.bytes));
+  CUDA_CHECK(cudaMemset(selB.ptr, 0xff, selB.bytes));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  // old: T = 1 kernels row by row (each with its own one-row control block)
+  DeviceBuffer ctl1 = DeviceBuffer::alloc(sizeof(FastCtl));
+  for (int t = 0; t < T; ++t) {
+    qs_set_ctl<<<1, 32>>>(ctl1.as<FastCtl>(), pos0 + t, 1);
+    SelArgs sa{ctl1.as<FastCtl>(), iq.as<bf16>() + (size_t)t * 512, ck.as<bf16>(), selA.as<int32_t>() + (size_t)t * 2052, max_seq, ws.as<float>()};
+    qsa_select(sa, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+  qsa_select_onepass(QsOnePass{ctl.as<FastCtl>(), iq.as<bf16>(), ck.as<bf16>(), selB.as<int32_t>(), ows.as<float>(), pf_dec_ws_ld(max_seq), T, max_seq}, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::vector<int32_t> a((size_t)T * 2052), b((size_t)T * 2052);
+  CUDA_CHECK(cudaMemcpy(a.data(), selA.ptr, a.size() * 4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(b.data(), selB.ptr, b.size() * 4, cudaMemcpyDeviceToHost));
+  std::map<std::string, double> r;
+  int bad = 0;
+  for (int t = 0; t < T; ++t)
+    for (int i = 0; i < 2052; ++i)
+      if (a[(size_t)t * 2052 + i] != b[(size_t)t * 2052 + i]) {
+        ++bad;
+        break;
+      }
+  int vmin = 1 << 30;  // sanity: valid (>= 0) entries of the first 2048 slots of every one-pass row (2048 for a sparse row, p + 1 for a dense one)
+  for (int t = 0; t < T; ++t) {
+    int v = 0;
+    for (int i = 0; i < 2048; ++i) v += b[(size_t)t * 2052 + i] >= 0;
+    vmin = std::min(vmin, v);
+  }
+  r["rows"] = T;
+  r["sel_rows_bad"] = bad;
+  r["sel_valid_min"] = vmin;
+  r["nblocks"] = N / 4;
+  if (with_attn) {
+    DeviceBuffer kc = DeviceBuffer::alloc((size_t)N * 512 * 2), vc = DeviceBuffer::alloc((size_t)N * 512 * 2);
+    DeviceBuffer q = DeviceBuffer::alloc((size_t)T * 4096 * 2), gate = DeviceBuffer::alloc((size_t)T * 4096 * 2);
+    fill(kc.as<bf16>(), (size_t)N * 512, seed * 7 + 3, 0, 1.0f);
+    fill(vc.as<bf16>(), (size_t)N * 512, seed * 7 + 4, 0, 1.0f);
+    fill(q.as<bf16>(), (size_t)T * 4096, seed * 7 + 5, 0, 1.0f);
+    fill(gate.as<bf16>(), (size_t)T * 4096, seed * 7 + 6, 0, 1.0f);
+    DeviceBuffer oa = DeviceBuffer::alloc((size_t)T * 4096 * 2), ob = DeviceBuffer::alloc((size_t)T * 4096 * 2);
+    DeviceBuffer part = DeviceBuffer::alloc((size_t)8 * ATTN_PART_ROW * 4);
+    AttnLanes al{};
+    for (int t = 0; t < T; ++t) {
+      AttnArgs aa{};
+      aa.q = q.as<bf16>() + (size_t)t * 4096;
+      aa.gate = gate.as<bf16>() + (size_t)t * 4096;
+      aa.kc = kc.ptr;
+      aa.vc = vc.ptr;
+      aa.sel = selA.as<int32_t>() + (size_t)t * 2052;
+      aa.part = part.as<float>();
+      aa.fp8 = false;
+      aa.scale = 0.0625f;
+      aa.vs = 1.f;
+      aa.ao = oa.as<bf16>() + (size_t)t * 4096;
+      attn_decode(aa, 0);
+      aa.sel = selB.as<int32_t>() + (size_t)t * 2052;
+      aa.part = part.as<float>() + (size_t)t * ATTN_PART_ROW;
+      aa.ao = ob.as<bf16>() + (size_t)t * 4096;
+      al.a[t] = aa;
+    }
+    al.n = T;
+    attn_decode_lanes(al, 0);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<uint16_t> x((size_t)T * 4096), y((size_t)T * 4096);
+    CUDA_CHECK(cudaMemcpy(x.data(), oa.ptr, x.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(y.data(), ob.ptr, y.size() * 2, cudaMemcpyDeviceToHost));
+    int abad = 0;
+    for (size_t i = 0; i < x.size(); ++i) abad += x[i] != y[i];
+    r["attn_words_bad"] = abad;
+  }
+  return r;
+}
 }  // namespace q4m

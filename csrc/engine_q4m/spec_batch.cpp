@@ -160,9 +160,10 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
     p.x = B.bi;
     p.xstride = 2048;
     p.nseg = 4;
-    p.seg[0] = rseg(q.q, EPI_STORE, B.qg, NQ * HD * 2);
-    p.seg[1] = rseg(q.k, EPI_STORE, B.kk, NKV * HD);
-    p.seg[2] = rseg(q.v, EPI_STORE, B.vv, NKV * HD);
+    const bool d8 = mtp && dq_.dense8;  // DQ: the drafter's W8A16 attention projections
+    p.seg[0] = rseg(d8 ? dq_.q : q.q, EPI_STORE, B.qg, NQ * HD * 2);
+    p.seg[1] = rseg(d8 ? dq_.k : q.k, EPI_STORE, B.kk, NKV * HD);
+    p.seg[2] = rseg(d8 ? dq_.v : q.v, EPI_STORE, B.vv, NKV * HD);
     p.seg[3] = rseg(q.idx, EPI_STORE, B.iq, (IDX_H + 1) * IDX_D);
     rfinish(p);
     rgemv(p, s);
@@ -249,7 +250,7 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
       o.xq = B.oq;
     }
     o.nseg = 1;
-    o.seg[0] = rseg(q.o, EPI_COMBINE, B.attn_out, H);
+    o.seg[0] = rseg(d8 ? dq_.o : q.o, EPI_COMBINE, B.attn_out, H);
     rfinish(o);
     o.Xres = Xin;
     o.inj = B.inj_a;
@@ -293,6 +294,13 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
     ma.w2 = m.w2.as<uint8_t>();
     ma.s2 = m.s2.as<uint8_t>();
     ma.qs = f.qs[L].as<float>();
+  } else if (dq_.exp4) {  // DQ: NVFP4 weight-only drafter experts
+    ma.fp4_experts = true;
+    ma.w13 = dq_.w13.as<uint8_t>();
+    ma.s13 = dq_.s13.as<uint8_t>();
+    ma.w2 = dq_.w2.as<uint8_t>();
+    ma.s2 = dq_.s2.as<uint8_t>();
+    ma.qs = dq_.qs.as<float>();
   } else {
     ma.g_up = m.mtp_gate_up.as<bf16>();
     ma.g_down = m.mtp_down.as<bf16>();
@@ -326,7 +334,7 @@ void Engine::spec_launch_mtp_rows_b(const bf16* hid, bf16* Xout) {
   e.x = B.e1;
   e.xstride = 2048;
   e.nseg = 1;
-  e.seg[0] = rseg(mw.fc_embedding, EPI_STORE, B.ee, H);
+  e.seg[0] = rseg(dq_.dense8 ? dq_.fc_e : mw.fc_embedding, EPI_STORE, B.ee, H);
   rfinish(e);
   rgemv(e, s);
   for (int st = 0; st < 4; ++st) {
@@ -336,7 +344,7 @@ void Engine::spec_launch_mtp_rows_b(const bf16* hid, bf16* Xout) {
     h.x = B.h1 + st * H;
     h.xstride = H4;
     h.nseg = 1;
-    h.seg[0] = rseg(mw.fc_hidden, EPI_STORE, B.hh + st * H, H4);
+    h.seg[0] = rseg(dq_.dense8 ? dq_.fc_h : mw.fc_hidden, EPI_STORE, B.hh + st * H, H4);
     rfinish(h);
     rgemv(h, s);
   }
@@ -491,7 +499,7 @@ void Engine::spec_launch_verify_b(int) {
   lh.nseg = 1;
   lh.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogitsB, VOCAB);
   lh.seg[0].rows = P.nd;  // draft vocabulary: the first rows of the lm_head, or of its ordered copy
-  if (dv_on(P.nd)) lh.seg[0].w = dv_rows(P.nd);
+  if (dv_on(P.nd)) dq_head_seg(lh.seg[0], P.nd, false);
   rfinish(lh);
   rgemv(lh, s);
   for (int i = 0; i < P.n; ++i) {
@@ -706,6 +714,13 @@ void Engine::set_attn_lanes(bool on) {
   for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);
   bgraphs_.clear();
   attn_lanes_ = on;
+}
+
+void Engine::set_qsa_onepass(bool on) {  // QS
+  if (on == qsa_onepass_on()) return;
+  if (spec_ && spec_->active) throw std::runtime_error("set_qsa_onepass: a speculation is active");
+  CUDA_CHECK(cudaDeviceSynchronize());
+  qsa_onepass_set(on);  // the verify / chain graphs are keyed by the flag (spec_run_graph), the batched graphs do not use the one-pass path
 }
 
 void Engine::batch_warm(int nd) {

@@ -442,7 +442,7 @@ int rgemv(const RGemvParams& p, cudaStream_t s) {
   for (int i = 0; i < p.nseg; ++i) {
     if (p.xq && p.seg[i].fmt != GFMT_MXFP8) throw std::runtime_error("rgemv: pre-quantised activations feed MXFP8 segments only");
     if (p.seg[i].fmt == GFMT_BF16 && p.seg[i].aq) throw std::runtime_error("rgemv: BF16 segments take the raw activation (aq = 0)");
-    if (p.seg[i].fmt == GFMT_MXFP8 && !p.seg[i].aq) throw std::runtime_error("rgemv: MXFP8 segments are W8A8 (aq = 1)");
+    if (p.seg[i].fmt == GFMT_MXFP8 && !p.seg[i].aq && !p.seg[i].a16) throw std::runtime_error("rgemv: MXFP8 segments are W8A8 (aq = 1) unless a16 (the drafter W8A16 copies)");
   }
   if (p.pro == PRO_GDNNORM && p.K != 4096) throw std::runtime_error("rgemv: PRO_GDNNORM needs K = 4096");
   const int total = p.row0[p.nseg];

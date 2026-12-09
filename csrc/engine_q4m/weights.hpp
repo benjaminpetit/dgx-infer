@@ -22,6 +22,7 @@ struct Linear {
   int N = 0, K = 0;
   DeviceBuffer w;      // BF16 bf16[N,K]; MXFP8 u8 e4m3[N,K]
   DeviceBuffer scale;  // MXFP8 u8 ue8m0[N,K/32]
+  bool a16 = false;    // DQ: MXFP8 weights with bf16 activations (W8A16, the drafter's compressed copies): rseg gives aq = 0
 };
 
 // Hyperconnection. hc_norm is BF16 on disk; stored as f32 holding the bf16-exact values (as the main engine does).

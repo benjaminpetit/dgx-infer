@@ -26,6 +26,8 @@ constexpr int DF_MASK_TOKEN = 248077;  // <|MASK|>
 
 struct DfLayerW {
   const bf16 *wqkv, *wo, *wgu, *wdown;  // [2560][2048], [2048][2048], [12288][2048] (gate rows then up rows), [2048][6144]; with fp8 weights: e4m3 bytes (same shapes)
+  const uint8_t *fgu = nullptr, *fsgu = nullptr, *fdown = nullptr, *fsdown = nullptr;  // DQ (DGXI_DF_MLP_FP4): NVFP4 weight-only MLP: codes [N][K / 2], e4m3 scales per 16 k [N][K / 16] (null = off)
+  float gsgu = 0.f, gsdown = 0.f;               // DQ: the matrices' global scales
   const uint8_t *sqkv, *so, *sgu, *sdown;  // fp8 weights: ue8m0 block scales [N][K/32] (null = BF16 weights)
   const bf16 *attn_kp, *mlp_kp;         // kernel_projection [512][2048]
   const bf16 *attn_base, *mlp_base;     // base_kernel [2 sides][2 taps][2048]
@@ -43,6 +45,8 @@ struct DfWeights {
 // come from up to 5 segments of kseg columns each (x[j] + m * xs). (The SwiGLU input is precomputed by df_swiglu_kernel, K1 fix 1.)
 struct DfGemvArgs {
   const bf16* w = nullptr;
+  const uint8_t* sc4 = nullptr;  // DQ: != null: w holds NVFP4 codes [N][K / 2] with e4m3 scales sc4 [N][K / 16] and the global scale gs (K a multiple of 1024, K <= 6144)
+  float gs = 1.f;
   const uint8_t* sc = nullptr;  // != null: w holds e4m3 bytes [N][K] with ue8m0 scales sc [N][K / 32] (K a multiple of 512)
   int N = 0, K = 0, M = 1;
   const bf16* x[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};

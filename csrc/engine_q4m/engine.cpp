@@ -50,6 +50,7 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   rep_ = load_engine_weights(model_dir, o, w_, s);
   cudaStreamDestroy(s);
   if (!rep_.ok()) throw std::runtime_error("q4m weight load failed (see load_report)");
+  dq_init();  // DQ: the drafter's compressed copies (env switches, default off)
   ple_open_store(model_dir);  // PLE offload: the sidecar's identity is checked against the loaded checkpoint before anything is served
   arena_.buf = DeviceBuffer::alloc(cfg.arena_mib << 20);
   kv_fp8_ = cfg.kv_fp8;
