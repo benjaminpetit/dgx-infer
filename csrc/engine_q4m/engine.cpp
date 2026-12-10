@@ -1,4 +1,5 @@
 #include "engine_q4m/engine.hpp"
+#include "engine_q4m/tc_rows.hpp"  // TC1
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload (ple_q4m_stage.cpp)
 #include "engine_q4m/vis_q4m.hpp"  // phase V
@@ -51,6 +52,28 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   cudaStreamDestroy(s);
   if (!rep_.ok()) throw std::runtime_error("q4m weight load failed (see load_report)");
   dq_init();  // DQ: the drafter's compressed copies (env switches, default off)
+  if (tc_rows_on()) {  // TC1: the main model's weights (not the drafters') run on the tensor-core row kernels
+    auto lin = [](const Linear& l) { tc_register(l.w.ptr); };
+    for (const LayerW& lw : w_.layers) {
+      if (!lw.loaded) continue;
+      tc_register(lw.attn_hc.down.w.ptr);
+      tc_register(lw.mlp_hc.down.w.ptr);
+      if (lw.is_attn) {
+        for (const Linear* l : {&lw.qsa.q, &lw.qsa.k, &lw.qsa.v, &lw.qsa.o, &lw.qsa.idx}) lin(*l);
+      } else {
+        for (const Linear* l : {&lw.gdn.qkv, &lw.gdn.z, &lw.gdn.out, &lw.gdn.a, &lw.gdn.b}) lin(*l);
+      }
+      lin(lw.moe.router);
+      lin(lw.moe.shared_gate);
+      tc_register(lw.moe.w13.ptr);
+    }
+    tc_register(w_.final_hc.down.w.ptr);
+    lin(w_.lm_head);
+    lin(w_.ple.key);
+    lin(w_.ple.value);
+    tc_rows_warm();
+    std::fprintf(stderr, "[tc-rows] DGXI_TC_ROWS=1: main-model GEMV / HC / MoE on the row-invariant tensor-core kernels\n");
+  }
   ple_open_store(model_dir);  // PLE offload: the sidecar's identity is checked against the loaded checkpoint before anything is served
   arena_.buf = DeviceBuffer::alloc(cfg.arena_mib << 20);
   kv_fp8_ = cfg.kv_fp8;

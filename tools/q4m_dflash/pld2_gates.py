@@ -411,6 +411,48 @@ def do_speed(E, q, rec, model, names, seeds, n, minlen):
 
 
 
+def do_pcab(E, q, rec, model, names, seeds, n, minlen):
+    """PC (chain skip): PLD2 on in both arms, DGXI_PLD_MTP_SKIPCHAIN off / on in one process, same seeds, interleaved. The skip is exact AND deterministic (the stand-alone chain launch reproduces
+    the unskipped state), so the sampled token streams must be BIT-IDENTICAL per (prompt, seed); tok/s from engine cycle ms."""
+    from pld1_gates import get_ids
+    ids_of = get_ids(model, names)
+    first = ids_of[names[0]]
+    for sk in (0, 1):
+        q.Engine.pld_skipchain(sk)
+        pld_set(q, True, minlen)
+        E.generate_spec(first, 64, [], 0, seed=1, **P_A)
+        if "copy_textwrap" in ids_of:
+            E.generate_spec(ids_of["copy_textwrap"], 64, [], 0, seed=1, **P_A)
+    out = {}
+    ident = tot_runs = 0
+    for nm in names:
+        ids = ids_of[nm]
+        tot = {0: [0, 0.0, 0, 0, 0, 0], 1: [0, 0.0, 0, 0, 0, 0]}
+        for sd in range(1, seeds + 1):
+            res = {}
+            for sk in ((0, 1) if sd % 2 else (1, 0)):
+                q.Engine.pld_skipchain(sk)
+                pld_set(q, True, minlen)
+                o = E.generate_spec(ids, n, STOP, 0, seed=sd, **P_A)
+                st = E.e.spec_stats()
+                res[sk] = list(o)
+                for k, v in enumerate((len(o) - 1, st["ms_cycles"], int(st.get("pld_cyc", 0)), st["cycles"], int(st.get("pc_skip", 0)), int(st.get("pc_flush", 0)))):
+                    tot[sk][k] += v
+            tot_runs += 1
+            ident += int(res[0] == res[1])
+            if res[0] != res[1]:
+                print("  DIFF", nm, "seed", sd, flush=True)
+        g = 100.0 * ((tot[1][0] / tot[1][1]) / (tot[0][0] / tot[0][1]) - 1.0)
+        out[nm] = dict(gain=g, off_tps=1000 * tot[0][0] / tot[0][1], on_tps=1000 * tot[1][0] / tot[1][1], pld_cyc=tot[1][2], cycles=tot[1][3], skipped=tot[1][4], flushed=tot[1][5])
+        print("[%s] skip off %.1f tok/s  skip on %.1f  gain %+.1f %%  (PLD cycles %d/%d, chains skipped %d, stand-alone launches %d)" % (nm, out[nm]["off_tps"], out[nm]["on_tps"], g, tot[1][2], tot[1][3], tot[1][4], tot[1][5]), flush=True)
+    q.Engine.pld_skipchain(0)
+    pld_set(q, False)
+    rec(f"pcab: token streams bit-identical skip on vs off: {ident}/{tot_runs} runs (prompts {len(names)}, seeds {seeds})", ident == tot_runs, ident=ident, runs=tot_runs)
+    sk_total = sum(v["skipped"] for v in out.values())
+    rec(f"pcab: chains skipped in the on arm: {sk_total} (must be > 0)", sk_total > 0, skipped=sk_total)
+    return out
+
+
 def lg64(x):
     """logits as float64: the engine returns bf16 as uint16 bit patterns (the entropy diagnostic of the first version read those bits as numbers: its max p / entropy values were wrong)."""
     a = np.asarray(x).reshape(-1)
@@ -565,7 +607,7 @@ def main():
     ap.add_argument("--dv-order", default="")
     a = ap.parse_args()
     import _dgxi_q4m as q
-    eng = q.Engine(a.model, max_seq=(max(a.max_seq, a.max_seq_speed) if 'speed' in a.mode else a.max_seq), arena_mib=6144)
+    eng = q.Engine(a.model, max_seq=(max(a.max_seq, a.max_seq_speed) if ('speed' in a.mode or 'pcab' in a.mode) else a.max_seq), arena_mib=6144)
     if a.dv_order:
         print("draft order:", eng.set_draft_order(a.dv_order), "ids", flush=True)
     if hasattr(q, "set_q_draft_default"):
@@ -599,6 +641,8 @@ def main():
         do_nohit(E, q, rec, {k: v for k, v in prompts.items() if k != "copy"})
     if "speed" in modes:
         extra["speed"] = do_speed(E, q, rec, a.model, a.prompts.split(","), a.seeds, a.n_speed, a.minlen)
+    if "pcab" in modes:
+        extra["pcab"] = do_pcab(E, q, rec, a.model, a.prompts.split(","), a.seeds, a.n_speed, a.minlen)
     if "e2e" in modes:
         only = {int(x) for x in a.e2e_only.split(",") if x} or None
         do_e2e(E, q, rec, a.model, a.n, a.n_tok, only, prompts)

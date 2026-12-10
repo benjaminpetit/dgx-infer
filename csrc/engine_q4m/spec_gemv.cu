@@ -10,6 +10,7 @@
 #include "engine_q4m/fast_common.cuh"
 #include "engine_q4m/spec.hpp"
 #include "engine_q4m/screen_head.hpp"  // SH2
+#include "engine_q4m/tc_rows_dispatch.hpp"  // TC1
 
 namespace q4m {
 namespace {
@@ -437,6 +438,10 @@ void warm_k() {
 }  // namespace
 
 int rgemv(const RGemvParams& p, cudaStream_t s) {
+  if (tc_rows_on()) {  // TC1
+    int nb;
+    if (tc_try_rgemv(p, s, &nb)) return nb;
+  }
   if (p.nseg < 1 || p.nseg > 4) throw std::runtime_error("rgemv: bad segment count");
   if (p.xq && (p.K != 4096 && p.K != 2048)) throw std::runtime_error("rgemv: xq needs K = 2048 or 4096");
   for (int i = 0; i < p.nseg; ++i) {

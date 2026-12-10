@@ -14,7 +14,7 @@ import sysconfig
 
 from transformers import AutoTokenizer
 
-LENGTHS = {"128k": 131008, "256k": 262080, "512k": 524224, "1m": 1048000}
+LENGTHS = {"32k": 32704, "64k": 65472, "128k": 131008, "256k": 262080, "512k": 524224, "1m": 1048000}  # TC1: + 32k / 64k (phase 8.5 lengths)
 DEPTHS = [5, 25, 50, 75, 95]
 WORDS = ["AMBER", "BASALT", "CEDAR", "DELTA", "EMBER", "FJORD", "GARNET", "HARBOR", "INDIGO", "JUNIPER", "KESTREL",
          "LAGOON", "MAGNET", "NECTAR", "OBSIDIAN", "PEBBLE", "QUARTZ", "RAVEN", "SAFFRON", "TUNDRA", "UMBER", "VELVET",

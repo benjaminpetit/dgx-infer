@@ -20,6 +20,14 @@ SETS = {
     "l128k": (131072 - 64, ["logging/handlers.py", "imaplib.py", "optparse.py", "http/client.py", "importlib/_bootstrap.py", "collections/__init__.py",
                             "xmlrpc/client.py", "ssl.py", "pathlib.py", "asyncio/unix_events.py", "runpy.py", "urllib/parse.py",
                             "multiprocessing/managers.py", "http/server.py", "platform.py", "email/message.py", "asyncio/selector_events.py"]),
+    # TC1 (docs/qwen4_tc_stage1_plan.md): the 24K-128K long band of phase 8.5 (l32k / l64k / l128k above, plus these, disjoint file sets)
+    "l24k": (24000, ["calendar.py", "gettext.py", "zipapp.py", "netrc.py", "fileinput.py", "sched.py", "graphlib.py", "contextlib.py", "copy.py"]),
+    "l48k": (48000, ["smtplib.py", "poplib.py", "mimetypes.py", "webbrowser.py", "trace.py", "profile.py", "pstats.py", "cProfile.py", "timeit.py",
+                     "selectors.py", "queue.py", "weakref.py", "numbers.py"]),
+    "l96k": (96000, ["concurrent/futures/process.py", "concurrent/futures/thread.py", "concurrent/futures/_base.py", "asyncio/tasks.py", "asyncio/streams.py",
+                     "asyncio/events.py", "email/utils.py", "email/feedparser.py", "html/parser.py", "http/cookiejar.py", "http/cookies.py", "unittest/case.py",
+                     "unittest/mock.py", "csv.py", "hashlib.py", "hmac.py", "base64.py", "quopri.py", "wave.py", "token.py", "tokenize.py", "codeop.py",
+                     "code.py", "dis.py", "opcode.py"]),
 }
 USED = set()
 FILL = ["pydoc.py", "_pydatetime.py", "doctest.py", "pickletools.py", "locale.py", "turtle.py", "_pyio.py", "inspect.py", "tarfile.py",

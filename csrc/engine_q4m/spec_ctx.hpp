@@ -77,6 +77,11 @@ struct SpecRun {
   std::vector<int64_t> sub;
   std::vector<uint16_t> shid, sx4;
   std::chrono::steady_clock::time_point tmain;
+  // PF1 (DGXI_PF_DEFER_AHEAD): the PLE read-ahead of the next chunk, issued after the first layers of this step are launched instead of before them
+  bool ahead_pend = false;
+  size_t ahead_from = 0;
+  int ahead_n = 0;
+  int64_t ahead_cx[2] = {0, 0};
 };
 
 struct Engine::SpecCtx {

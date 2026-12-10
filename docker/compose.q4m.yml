@@ -38,10 +38,11 @@ services:
     ipc: host
     ulimits: {memlock: -1}
     volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil-mtp1207}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro", "${DGXI_DFLASH_DIR:-${HOME}/models/qwen4-dflash2}:/dflash:ro"]
-    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}", "DGXI_MTP_EXP_FP4=${DGXI_MTP_EXP_FP4:-1}", "DGXI_MTP_DENSE_FP8=${DGXI_MTP_DENSE_FP8:-1}", "DGXI_MTP_HEAD_FP8=${DGXI_MTP_HEAD_FP8:-1}", "DGXI_QSA_ONEPASS=${DGXI_QSA_ONEPASS:-1}", "DGXI_QSA_ONEPASS_B=${DGXI_QSA_ONEPASS_B:-1}"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}", "DGXI_MTP_EXP_FP4=${DGXI_MTP_EXP_FP4:-1}", "DGXI_MTP_DENSE_FP8=${DGXI_MTP_DENSE_FP8:-1}", "DGXI_MTP_HEAD_FP8=${DGXI_MTP_HEAD_FP8:-1}", "DGXI_QSA_ONEPASS=${DGXI_QSA_ONEPASS:-1}", "DGXI_QSA_ONEPASS_B=${DGXI_QSA_ONEPASS_B:-1}", "DGXI_PF_DEFER_AHEAD=${DGXI_PF_DEFER_AHEAD:-1}"]
     # DQ (docs/qwen4_results.md "DQ"): MTP drafter weights compressed at load (experts NVFP4 W4A16, attention / fc / draft head FP8 W8A16); drafter-only, the target verifies every token (exact); -1.8 ms per K = 2 cycle, +4 .. 9 % tok/s. 0 turns each off. DGXI_DF_HEAD_FP8 / DGXI_DF_MLP_FP4 (DFlash drafter) stay off.
     # QS (docs/qwen4_results.md "QS"): one-pass QSA select for the verify rows; bitwise exact; +3 % at 30K, +6 % at 100K, +16 % at 250K context. The C++ default is OFF; DGXI_QSA_ONEPASS=0 turns it off here.
     # QB (docs/qwen4_results.md "QB"): the same one-pass select for the BATCHED cycles (2-4 concurrent requests at long context); bitwise exact; 4 requests: +7.5 % cycle speed at 76K, +12 % at 120K, 0 at <= 32K. The C++ default is OFF; DGXI_QSA_ONEPASS_B=0 turns it off here.
+    # PF (docs/qwen4_results.md "PF"): compute_chunk 8192 + deferred PLE read-ahead: exact, -5..-8 % cold prefill (+~1 GiB; a decoding neighbour may wait ~1.5 s per prefill step).
     # PLD2 (docs/qwen4_results.md "PLD2"): prompt lookup for sampled requests on the MTP (L >= 8, m <= 7; exact; solo edit-heavy +4-9 %, long agent turns ~+5 %); DGXI_PLD_MTP=0 turns it off.
     # PLD (docs/qwen4_results.md "PLD1"): greedy prompt-lookup drafting on top of DFlash, greedy (temperature 0) DFlash requests only; sampled requests stay on the MTP. The C++ default is OFF; DGXI_PLD=0 turns it off here.
     # LX: --max-seq up to 1,048,576 is allowed by the launcher (docs/qwen4_results.md "LX"; 524288 is what is served). server.launch_q4m raises the shared --max-seq cap (262144) for this model. arena_mib 1024
@@ -54,7 +55,7 @@ services:
     # no per-request switching (it would cost drafter state on prefix-cache follow-ups). DGXI_DF_SAMPLED=1 = DFlash for sampled (better for code/long docs without tools). "--drafter", "mtp" restores the old default.
     entrypoint: ["python3", "-m", "server.launch_q4m"]
     command: ["--model", "/model", "--host", "0.0.0.0", "--port", "8000", "--log-requests",
-              "--max-seq", "524288", "--kv-fmt", "bf16", "--max-body-mib", "64", "--opts", "{\"arena_mib\":1024}",
+              "--max-seq", "524288", "--kv-fmt", "bf16", "--max-body-mib", "64", "--opts", "{\"arena_mib\":1024,\"compute_chunk\":8192}",
               "--ngram-table", "disk", "--ngram-sidecar", "/ngram/ple_q4m.sidecar",
               "--image-max-pixels", "2457600",
               "--drafter", "dflash", "--dflash-dir", "/dflash"]

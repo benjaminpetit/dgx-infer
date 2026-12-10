@@ -9,8 +9,9 @@ PORT=${PORT:-8001}
 O=/src/build/q4m/s4
 mkdir -p $O
 rm -f $O/STOP $O/READY
+SRVO=${SRV_OPTS:-'{"arena_mib":1024}'}  # PF: SRV_OPTS overrides the engine options (e.g. compute_chunk)
 python3 -m server.launch_q4m --model /model --host 0.0.0.0 --port $PORT --log-requests --max-seq ${MAXSEQ:-524288} --kv-fmt bf16 --max-body-mib 64 \
-  --opts '{"arena_mib":1024}' --ngram-table disk --ngram-sidecar /ngram/ple_q4m.sidecar --image-max-pixels 2457600 \
+  --opts "$SRVO" --ngram-table disk --ngram-sidecar /ngram/ple_q4m.sidecar --image-max-pixels 2457600 \
   --drafter ${DRAFTER:-mtp} --dflash-dir /ckpt > $O/$LABEL.server.log 2>&1 &
 SP=$!
 trap 'kill -TERM $SP 2>/dev/null; wait $SP 2>/dev/null' EXIT

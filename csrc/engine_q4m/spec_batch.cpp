@@ -9,7 +9,11 @@
 // pointers taken from the batch plan; they are captured into one CUDA graph per (slot mask, sampled mask).
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 
 #include "engine_q4m/engine.hpp"
@@ -17,6 +21,7 @@
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/tc_rows.hpp"  // TC1
 #include "engine_q4m/spec_ctx.hpp"
 #include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload
 
@@ -24,6 +29,132 @@ namespace q4m {
 namespace {
 using clk = std::chrono::steady_clock;
 double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
+
+// ===== BR: batched row allocator (docs/qwen4_results.md "BR"; default OFF: DGXI_BATCH_ROWS=1). Per cycle each sequence of a batched cycle gets T_i rows (sum <= TMAX = 8): the
+// 2 rows of K = 1 plus spare rows from a per-sequence policy: a PLD copy proposal (L >= DGXI_PLD_MTP_MINLEN, history only, M1 off) or the MTP chain (K = T - 1 drafts, produced by
+// batched chain steps inside the graph). The choice uses only the histories and the per-sequence acceptance counters of earlier cycles (never the uniforms of the cycle), so the
+// verify of every row stays the T = 1 step of that row (greedy == solo) and the sampled rule is the one-hot rule of PLD2 / the MTP (distribution-exact).
+struct BrCfg {
+  int on = 0, kmax = 3, pmax = 5;
+  bool pld = true, warm = true;
+  double rm = 2.6, rp = 2.4, margin = 1.03;  // ms per MTP row (verify row + its chain share), per PLD row; threshold factor on the tokens-per-ms of the cycle
+};
+const BrCfg& brc() {
+  static const BrCfg c = [] {
+    BrCfg k;
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS")) { k.on = std::atoi(e); if (k.on < 0 || k.on > 3) k.on = 0; }  // 1 = the policy, 2 = test seam: random (history-independent) row mixes, exactness stress
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_KMAX")) k.kmax = std::max(1, std::min(3, std::atoi(e)));
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_PMAX")) k.pmax = std::max(1, std::min(7, std::atoi(e)));
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_PLD")) k.pld = std::atoi(e) != 0;
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_WARM")) k.warm = std::atoi(e) != 0;
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_RM")) k.rm = std::atof(e);
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_RP")) k.rp = std::atof(e);
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_MARGIN")) k.margin = std::atof(e);
+    return k;
+  }();
+  return c;
+}
+// DGXI_BATCH_ROWS_FILE is a BENCH-ONLY seam (A/B arms in one process); never set it in production. The mode is clamped to 0..3 (anything else means 0).
+// Mode now: DGXI_BATCH_ROWS at start (0 off, 1 policy, 2 random-mix stress seam, 3 restricted policy); A/B seam for the benches: DGXI_BATCH_ROWS_FILE = a file whose first character (0 / 1 / 2) is re-read at most
+// every 200 ms (so one server process can alternate the arms; the flag is read once per cycle).
+int br_mode() {
+  static const char* fe = std::getenv("DGXI_BATCH_ROWS_FILE");
+  static int cur = brc().on;
+  static clk::time_point last = clk::now() - std::chrono::seconds(10);
+  if (fe && fe[0] && ms_since(last) > 200.0) {
+    last = clk::now();
+    if (FILE* f = std::fopen(fe, "r")) {
+      const int ch = std::fgetc(f);
+      std::fclose(f);
+      if (ch >= '0' && ch <= '3') cur = ch - '0';
+    }
+  }
+  return cur;
+}
+bool br_warm_wanted() {
+  static const char* fe = std::getenv("DGXI_BATCH_ROWS_FILE");
+  return brc().warm && (brc().on || (fe && fe[0]));
+}
+// NOTE: the BR state below (g_br, g_mctl_over, g_br_chk, g_br_pm, g_br_pd, g_br_pat) is process-global and assumes ONE Engine per process.
+struct BrState {
+  FastCtl* mctl1 = nullptr;  // chain controls of the batched chain steps [4]
+  bf16* chx = nullptr;       // chain rows [4][H4]
+  int32_t* pd = nullptr;     // pinned PLD drafts [4][8]
+  long cyc = 0, seqcyc = 0, pld_seq = 0, pld_acc = 0, pld_drafts = 0, chain_cyc = 0, hist[9] = {0}, lazy_cap = 0;
+  double lazy_ms = 0;
+} g_br;
+const FastCtl* g_mctl_over = nullptr;  // the chain step's drafter controls (spec_launch_mtp_rows_b)
+int g_br_chk[4] = {0, 0, 0, 0};        // chain steps after this cycle's first draft, per sequence of the plan (baked into the graph; the key carries them)
+int g_br_pm[4] = {0, 0, 0, 0};         // PLD drafts of the plan (host copy for the PLE staging)
+int32_t g_br_pd[4][8] = {{0}};
+std::map<uint32_t, int> g_br_pat;      // (T, chain steps) pattern of the plan -> small id in the graph key (0 = every sequence at K = 1)
+uint32_t br_pat(int n, const int* T, const int* chk) {
+  uint32_t p = 0;
+  for (int i = 0; i < n; ++i) p |= (uint32_t)(((T[i] - 2) & 7) | ((chk[i] & 3) << 3)) << (5 * i);
+  return p;
+}
+int br_pat_id(uint32_t p) {
+  if (!p) return 0;
+  auto it = g_br_pat.find(p);
+  if (it == g_br_pat.end()) it = g_br_pat.emplace(p, (int)g_br_pat.size() + 1).first;
+  return it->second;
+}
+void br_bufs() {
+  if (g_br.mctl1) return;
+  CUDA_CHECK(cudaMalloc(&g_br.mctl1, sizeof(FastCtl) * 4));
+  CUDA_CHECK(cudaMalloc(&g_br.chx, (size_t)4 * H4 * 2));
+  CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&g_br.pd), 4 * 8 * 4, cudaHostAllocDefault));
+}
+struct BrIn {
+  bool ext = true;  // the MTP chain may take rows beyond the baseline 2 (not M1, no confidence gate); PLD rows are not subject to it
+  int n_prod = 1, pm = 0;
+  double al[3] = {0.8, 0.68, 0.55}, pp = 0.82;
+};
+// Greedy row allocation: rows are added (best marginal accepted tokens per ms first) while the marginal gain per ms beats the tokens per ms of the cycle. cap[i] = most rows of i.
+// MTP ladder: P_k = prod of the first k conditional acceptances; PLD ladder: p^k. Cycle time = base(n) + spare rows x row cost (measured: 26.1 / 33.0 / 40.7 ms for 2 / 3 / 4 sequences at K = 1).
+void br_alloc(int n, const BrIn* in, const int* cap, int* T, int mode) {
+  static const double base_n[5] = {0, 20.2, 26.1, 33.0, 40.7};
+  const BrCfg& c = brc();
+  auto P = [&](int i, int k) {
+    if (in[i].pm > 0) return std::pow(in[i].pp, k);
+    double q = 1;
+    for (int j = 0; j < k && j < 3; ++j) q *= in[i].al[j];
+    return q;
+  };
+  auto rc = [&](int i) { return in[i].pm > 0 ? c.rp : c.rm; };
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    T[i] = 2;
+    rows += 2;
+  }
+  if (mode == 2) {  // test seam: random mixes (host RNG, independent of every device value): rows are added to random sequences, each step stops with probability 1/6
+    static uint64_t rs = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (unsigned)(rs >> 33); };
+    while (rows < 8 && rnd() % 6) {
+      const int i = rnd() % n;
+      if (T[i] < cap[i] && (in[i].ext || in[i].pm > 0)) ++T[i], ++rows;
+    }
+    return;
+  }
+  while (rows < 8) {
+    double E = 0, C = base_n[n];
+    for (int i = 0; i < n; ++i) {
+      E += 1;
+      for (int k = 1; k < T[i]; ++k) E += P(i, k);
+      C += (T[i] - 2) * rc(i);
+    }
+    int bi = -1;
+    double bg = 0;
+    for (int i = 0; i < n; ++i) {
+      if (T[i] >= cap[i] || (!in[i].ext && in[i].pm == 0)) continue;
+      const double g = P(i, T[i]) / rc(i);
+      if (g > bg) bg = g, bi = i;
+    }
+    if (bi < 0 || bg <= c.margin * E / C) break;
+    ++T[bi];
+    ++rows;
+  }
+}
 }  // namespace
 
 void Engine::spec_launch_ple_rows_b(bf16* X) {
@@ -140,10 +271,19 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
       rgdn_conv_b(cb, s);
       rgdn_rec_b(gb, s);
     }
-    rgnorm_rows(B.core, B.z, 4096, g.norm_w.as<bf16>(), c_.eps, B.oq, P.rows, s);  // the gated norm + qdq once per row, not once per CTA
+    const bool tc1 = tc_rows_on();  // TC1: the TC kernel takes the raw core rows and runs the gated norm + MXFP8 codes itself
+    if (!tc1) rgnorm_rows(B.core, B.z, 4096, g.norm_w.as<bf16>(), c_.eps, B.oq, P.rows, s);  // the gated norm + qdq once per row, not once per CTA
     RGemvParams o = base();
     o.K = 4096;
-    o.xq = B.oq;
+    if (tc1) {
+      o.x = B.core;
+      o.pro = PRO_GDNNORM;
+      o.z = B.z;
+      o.gnorm_w = g.norm_w.as<bf16>();
+      o.eps = c_.eps;
+    } else {
+      o.xq = B.oq;
+    }
     o.xstride = 4096;
     o.nseg = 1;
     o.seg[0] = rseg(g.out, EPI_COMBINE, B.attn_out, H);
@@ -280,7 +420,7 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
     o.K = 4096;
     o.x = B.ao;
     o.xstride = 4096;
-    if (!mtp) {  // MXFP8 o_proj: the activation qdq once per row (the drafter's o_proj is BF16 and takes the raw rows)
+    if (!mtp && !tc_rows_on()) {  // TC1: the TC path makes the MXFP8 codes of the raw rows itself. MXFP8 o_proj: the activation qdq once per row (the drafter's o_proj is BF16 and takes the raw rows)
       rquant_rows(B.ao, 4096, B.oq, P.rows, 4096, s);
       o.xq = B.oq;
     }
@@ -361,7 +501,8 @@ void Engine::spec_launch_mtp_rows_b(const bf16* hid, bf16* Xout) {
   const MtpW& mw = w_.mtp;
   cudaStream_t s = f.s;
   const int T = bplan_.rows;
-  MtpPreArgs pa{T, w_.embed.as<bf16>(), S.mctl, hid, mw.pre_norm_e.as<float>(), mw.pre_norm_h.as<float>(), c_.eps, B.e1, B.h1};
+  const FastCtl* mc = g_mctl_over ? g_mctl_over : S.mctl;  // BR: the batched chain step runs these rows with its own controls
+  MtpPreArgs pa{T, w_.embed.as<bf16>(), mc, hid, mw.pre_norm_e.as<float>(), mw.pre_norm_h.as<float>(), c_.eps, B.e1, B.h1};
   mtp_pre_norm(pa, s);
   RGemvParams e{};
   e.T = T;
@@ -384,7 +525,7 @@ void Engine::spec_launch_mtp_rows_b(const bf16* hid, bf16* Xout) {
     rgemv(h, s);
   }
   mtp_merge_rows(B.hh, B.ee, T, B.X0, s);
-  spec_launch_layer_rows_b(c_.n_layers, B.X0, Xout, S.mctl, true);
+  spec_launch_layer_rows_b(c_.n_layers, B.X0, Xout, mc, true);
   RHcArgs hf{};
   hf.T = T;
   hf.X = Xout;
@@ -558,9 +699,65 @@ void Engine::spec_launch_verify_b(int) {
     }
     mtp_chain_arm(S.devB + P.slot[i], s);
   }
+  // BR: batched MTP chain steps (K >= 2 sequences): step st runs one drafter row per sequence that still needs a draft (sorted by chain steps, so the rows of a step are a prefix
+  // of the previous step's rows and the hidden rows are carried in place), the solo chain graph's arithmetic per row: mtp_chain_ctl per sequence, the drafter layer rows with
+  // the sequence's own MTP KV, one drafter lm_head over the rows, draft_pick mode 1 per sequence.
+  int ord[4], nch = 0;
+  for (int i = 0; i < P.n; ++i)
+    if (g_br_chk[i] > 0) ord[nch++] = i;
+  if (nch > 0) {
+    std::stable_sort(ord, ord + nch, [&](int a, int b) { return g_br_chk[a] > g_br_chk[b]; });
+    const BPlan save = bplan_;
+    const int nd = save.nd, maxst = g_br_chk[ord[0]];
+    int slv[4];
+    for (int j = 0; j < nch; ++j) {
+      slv[j] = save.slot[ord[j]];
+      CUDA_CHECK(cudaMemcpyAsync(g_br.chx + (size_t)j * H4, S.mx2B + (size_t)slv[j] * H4, (size_t)H4 * 2, cudaMemcpyDeviceToDevice, s));
+    }
+    for (int st = 0; st < maxst; ++st) {
+      int m = 0;
+      while (m < nch && g_br_chk[ord[m]] > st) ++m;
+      BPlan C;
+      C.n = m;
+      C.rows = m;
+      C.nd = nd;
+      for (int j = 0; j < m; ++j) {
+        C.slot[j] = slv[j];
+        C.row0[j] = j;
+        C.T[j] = 1;
+        C.row_group[j] = j;
+        mtp_chain_ctl(S.devB + slv[j], g_br.mctl1 + j, s);
+      }
+      // Invariant: no `active` gating is needed for these rows: ext sequences have conf_tau = 0 and n_prod <= 4 < 8.
+      // RAII: the plan and the controls override are restored even if the launch throws.
+      struct BrChainGuard {
+        BPlan& bp;
+        BPlan sv;
+        ~BrChainGuard() {
+          bp = sv;
+          g_mctl_over = nullptr;
+        }
+      } gd{bplan_, save};
+      bplan_ = C;
+      g_mctl_over = g_br.mctl1;
+      spec_launch_mtp_rows_b(g_br.chx, g_br.chx);
+      RGemvParams ch{};
+      ch.T = m;
+      ch.K = 2048;
+      ch.x = S.mb.bi;
+      ch.xstride = H;
+      ch.nseg = 1;
+      ch.seg[0] = rseg(w_.lm_head, EPI_STORE, S.mlogitsB, VOCAB);
+      ch.seg[0].rows = nd;
+      if (dv_on(nd)) dq_head_seg(ch.seg[0], nd, false);
+      rfinish(ch);
+      rgemv(ch, s);
+      for (int j = 0; j < m; ++j) draft_pick(S.devB + slv[j], S.mlogitsB + (size_t)j * VOCAB, 1, nd, dv_map(nd), s);
+    }
+  }
 }
 
-// PLE offload (shadow / disk): the table rows of the 2 verify rows of every sequence of the plan (pending token + its draft, from the host copy of the
+// PLE offload (shadow / disk): the table rows of the verify rows (2, BR: T) of every sequence of the plan (pending token + its draft, from the host copy of the
 // sequence's SpecDev), staged like ple_stage_verify does for one sequence. Row r of the plan = entries [16 r, 16 r + 16) of the verify buffer.
 void Engine::ple_stage_batch() {
   const auto t0 = clk::now();
@@ -569,9 +766,11 @@ void Engine::ple_stage_batch() {
   int64_t ids[PleStage::kRowsPerSeq * 16];
   for (int i = 0; i < P.n; ++i) {
     const SpecDev& l = slots_[P.slot[i]].x->last;
-    const int32_t vt[2] = {l.tok, l.draft[0]};
+    int32_t vt[8];  // BR: T rows per sequence: the pending token and its drafts (the PLD proposal of this cycle replaces the device's MTP drafts)
+    vt[0] = l.tok;
+    for (int t = 1; t < P.T[i]; ++t) vt[t] = g_br_pm[i] > 0 ? g_br_pd[i][t - 1] : l.draft[t - 1];
     int64_t ctx[2] = {l.ple_ctx[0], l.ple_ctx[1]};
-    dgxi::ngram_q4m::hash_ids(vt, 2, ctx, c_.eos, p.mult.data(), p.sizes.data(), p.offsets.data(), ids + (size_t)P.row0[i] * 16);
+    dgxi::ngram_q4m::hash_ids(vt, P.T[i], ctx, c_.eos, p.mult.data(), p.sizes.data(), p.offsets.data(), ids + (size_t)P.row0[i] * 16);
   }
   const int64_t n = (int64_t)P.rows * 16;
   ple_->gather(ple_->vr, ids, n);
@@ -630,23 +829,86 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
     if (k == 0) P.nd = x.nd;
     else if (x.nd != P.nd) throw BatchSlotError(sl, "spec_cycle_batch: slots with different draft vocabularies");
     P.slot[k] = sl;
-    P.row0[k] = 2 * k;
-    P.T[k] = 2;
     P.samp[k] = x.sampling;
     P.m1[k] = spec_m1_on(x);
-    P.row_group[2 * k] = P.row_group[2 * k + 1] = k;
     mask |= 1 << sl;
     if (x.sampling) smask |= 1 << sl;
     if (P.m1[k]) m1mask |= 1 << sl;
     scr_all = scr_all && scr_ok(x.o, x.sampling);  // SH2
   }
-  P.rows = 2 * n;
+  // BR: rows per sequence (default 2 each = K = 1; DGXI_BATCH_ROWS=1: the allocator below), PLD drafts, chain steps
+  int Tk[4] = {2, 2, 2, 2}, chk[4] = {0, 0, 0, 0}, pmv[4] = {0, 0, 0, 0}, pmu[4] = {0, 0, 0, 0}, nprod[4] = {1, 1, 1, 1};
+  for (int k = 0; k < 4; ++k) g_br_pm[k] = 0;
+  const int brm = br_mode();  // BR: once per cycle
+  if (brm && n >= 2) {
+    const BrCfg& bc = brc();
+    const PldCfg& pc = pld_cfg();
+    BrIn in[4];
+    int capA[4], capB[4], TA[4], TB[4];
+    for (int k = 0; k < n; ++k) {
+      SlotX& x = *slots_[P.slot[k]].x;
+      BrIn& b = in[k];
+      b.ext = !P.m1[k] && !(x.o.tau > 0) && (brm != 3 || n <= 2);  // mode 3 = restricted: MTP chain rows only at n = 2 (PLD rows at any n when rows are spare)
+      b.n_prod = nprod[k] = std::max(1, x.last.n_prod);
+      constexpr double prior[3] = {0.80, 0.68, 0.55};
+      constexpr double kW = 6.0;
+      for (int j = 0; j < 3; ++j) b.al[j] = (x.last.acc_pos[j] - x.pst.off_acc[j] + kW * prior[j]) / (x.last.try_pos[j] - x.pst.off_try[j] + kW);
+      b.pp = (x.pst.bp_s + kW * 0.82) / (x.pst.bp_t + kW);
+      if (bc.pld && pc.mtp && x.pld && !P.m1[k]) {  // PLD2's lookup (history only): the proposal's drafts are verified like MTP rows
+        PldCfg pcm = pc;
+        pcm.minlen = pc.mtp_minlen;
+        int Lh = 0;
+        int m = x.pld->plan(pcm, g_br_pd[k], &Lh);
+        if (m > 0 && Lh < 12) m = std::min(m, pc.mtp_lowm);
+        m = std::min(m, std::min(bc.pmax, std::max(0, x.last.max_new - x.last.gen - 1)));
+        b.pm = pmv[k] = m;
+      }
+      capA[k] = b.pm > 0 ? 1 + b.pm : (b.ext ? 1 + bc.kmax : 2);   // desired rows: what the chain should produce for the next cycle
+      if (x.o.k > 0) capA[k] = std::min(capA[k], b.pm > 0 ? capA[k] : 1 + x.o.k);  // a request's fixed K bounds its MTP rows (PLD rows ignore K, as solo PLD2)
+      capB[k] = std::min(capA[k], b.pm > 0 ? capA[k] : 1 + b.n_prod);  // rows this cycle: the drafts that exist
+    }
+    br_alloc(n, in, capA, TA, brm);
+    br_alloc(n, in, capB, TB, brm);
+    for (int k = 0; k < n; ++k) {
+      Tk[k] = TB[k];
+      chk[k] = pmv[k] > 0 ? 0 : std::max(0, TA[k] - 2);  // chain steps after the first draft: the next cycle may have TA - 1 drafts
+      g_br_pm[k] = pmv[k];
+    }
+  }
+  int rows = 0;
+  for (int k = 0; k < n; ++k) {
+    P.T[k] = Tk[k];
+    pmu[k] = pmv[k] > 0 ? std::min(pmv[k], P.T[k] - 1) : 0;  // PLD drafts actually verified (the allocator may give fewer rows than proposed)
+    P.row0[k] = rows;
+    for (int t = 0; t < Tk[k]; ++t) P.row_group[rows + t] = k;
+    rows += Tk[k];
+    g_br_chk[k] = chk[k];
+  }
+  for (int k = n; k < 4; ++k) g_br_chk[k] = 0;
+  P.rows = rows;
   bplan_ = P;
+  const uint32_t pat = br_pat(n, Tk, chk);
+  if (pat) {
+    g_br.cyc += 1;
+    for (int k = 0; k < n; ++k) {
+      g_br.seqcyc += 1;
+      g_br.hist[Tk[k]] += 1;
+      g_br.pld_seq += pmu[k] > 0;
+      g_br.pld_drafts += pmu[k];
+      g_br.chain_cyc += chk[k] > 0;
+    }
+  }
+  br_bufs();  // BR: buffers of the batched chain step / PLD drafts, before any capture
+  for (int k = 0; k < n; ++k)
+    if (pmv[k] > 0) {  // PLD rows: the proposal replaces the device's MTP drafts (one stream-ordered pinned H2D copy per sequence, before the graph)
+      std::memcpy(g_br.pd + 8 * k, g_br_pd[k], (size_t)pmv[k] * 4);
+      CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(S.devB + P.slot[k]) + offsetof(SpecDev, draft), g_br.pd + 8 * k, (size_t)pmv[k] * 4, cudaMemcpyHostToDevice, f.s));
+    }
   // Q9b: every sequence below 64K rows: the graph without the long-select kernels (no-ops for such rows)
   bool shortp = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB;
   for (int k = 0; k < n; ++k) shortp = shortp && slots_[P.slot[k]].x->last.pos + 24 < 65536;
   qb_cur_ = qsa_onepass_b_on();  // QB: once per cycle, for the key and the launches of the (lazy) capture
-  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0) | (qb_cur_ ? 1 << 16 : 0);  // SH2: bit 15 = screened lm_head; QB: bit 16 = one-pass select
+  const int key = mask | (smask << 4) | (shortp ? 256 : 0) | (m1mask << 10) | (scr_all ? 1 << 15 : 0) | (qb_cur_ ? 1 << 16 : 0) | (br_pat_id(pat) << 17);  // SH2: bit 15 = screened lm_head; QB: bit 16 = one-pass select; BR: bits 17+ = (T, chain steps) pattern id
   ScrScope scr_scope_(scr_cur_, scr_all);  // SH2: the (lazy) capture below launches the screened variant; spec_launch_verify_b reads scr_cur_
   SelLongGuard sel_guard(!shortp);
   if (bg_pdl_ != f.pdl || bg_fp8_ != kv_fp8_ || bg_nd_ != P.nd) {
@@ -665,6 +927,7 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   } else {
     auto it = bgraphs_.find(key);
     if (it == bgraphs_.end()) {
+      const auto tcap = clk::now();
       cudaGraph_t g;
       CUDA_CHECK(cudaStreamBeginCapture(f.s, cudaStreamCaptureModeThreadLocal));
       try {
@@ -679,10 +942,16 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
       cudaGraphDestroy(g);
       it = bgraphs_.emplace(key, e).first;
       bstats_.captured += 1;
+      if (pat) {  // BR: a lazy capture of a (T, chain) pattern that was not warmed
+        g_br.lazy_cap += 1;
+        g_br.lazy_ms += ms_since(tcap);
+      }
     }
     CUDA_CHECK(cudaGraphLaunch(it->second, f.s));
   }
   } catch (...) {
+    for (int k = 0; k < 4; ++k) g_br_chk[k] = g_br_pm[k] = 0;
+    g_mctl_over = nullptr;
     ple_release_late();  // review 3 (q10 M2): an eager launch that threw after layer 1 left a kernel spinning on the late-staging flag
     throw;
   }
@@ -719,20 +988,35 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
     const int sl = P.slot[k];
     SlotX& x = *slots_[sl].x;
     const SpecDev& d = S.hostB[sl];
+    const SpecDev before = x.last;  // BR: auto-K counters before this cycle
     x.last = d;
     std::vector<int32_t>& o = out[order[k]];
     o.assign(d.emit, d.emit + std::max(0, std::min(d.n_emit, 8)));
     x.done = d.done != 0;
     x.n_cycles += 1;
     x.n_tokens += (int64_t)o.size();
-    x.n_rows += 2;
-    if (x.pld) x.pld->commit(o.data(), (int)o.size(), 0);  // PLD2: the history of the request sees the tokens of a batched cycle (no PLD cycle runs here)
+    x.n_rows += P.T[k];
+    const int mv = pmu[k];  // == min(pmv[k], P.T[k] - 1) when pmv[k] > 0
+    if (x.pld) x.pld->commit(o.data(), (int)o.size(), mv);  // PLD2: the history of the request sees the tokens of every cycle (BR: m_used = the PLD drafts of this row allocation)
+    if (mv > 0) {  // BR: auto-K / the allocator must not learn the MTP's acceptance from PLD rows (as PLD2): their counter increments go to the offsets
+      for (int i = 0; i < 8; ++i) {
+        x.pst.off_acc[i] += d.acc_pos[i] - before.acc_pos[i];
+        x.pst.off_try[i] += d.try_pos[i] - before.try_pos[i];
+      }
+      const int a = std::max(0, (int)o.size() - 1);
+      x.pst.bp_s += std::min(a, mv);
+      x.pst.bp_t += std::min(a, mv) + (a < mv ? 1 : 0);
+      g_br.pld_acc += std::min(a, mv);
+    } else if (brm) {
+      x.pst.mtp_cyc += 1;
+    }
     x.ms_cycles += ms;
     x.K_next = x.o.k > 0 ? x.o.k : 2;  // a solo cycle after a batched one starts from here
     x.T_next = 2;
   }
   bstats_.cycles += 1;
-  bstats_.rows += 2 * n;
+  for (int k = 0; k < 4; ++k) g_br_chk[k] = g_br_pm[k] = 0;
+  bstats_.rows += P.rows;
   bstats_.ms += ms;
 }
 
@@ -782,6 +1066,8 @@ void Engine::batch_warm(int nd) {
     bg_nd_ = nd;
   }
   (void)S;
+  br_bufs();
+  struct ChkReset { ~ChkReset() { for (int i = 0; i < 4; ++i) g_br_chk[i] = 0; } } chk_reset_;  // also when a capture throws
   const auto t0 = clk::now();
   const bool has_long = cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB;  // Q9b: the short variant (no long-select kernels) of every graph as well
   for (int variant = 0; variant < (has_long ? 2 : 1); ++variant)
@@ -789,27 +1075,42 @@ void Engine::batch_warm(int nd) {
     SelLongGuard sel_guard(variant == 0 ? true : false);
     for (int mask = 1; mask < (1 << n_slots_); ++mask) {
       if (__builtin_popcount(mask) < 2) continue;
-      BPlan P;
-      P.nd = nd;
+      BPlan P0;
+      P0.nd = nd;
       int k = 0, smask = 0, m1mask = 0;
       for (int sl = 0; sl < n_slots_; ++sl) {
         if (!(mask >> sl & 1)) continue;
-        P.slot[k] = sl;
-        P.row0[k] = 2 * k;
-        P.T[k] = 2;
-        P.samp[k] = smp != 0;
-        P.m1[k] = smp != 0 && q_draft_default();  // M1 variant of the default (a request that opts out captures its graph lazily)
-        P.row_group[2 * k] = P.row_group[2 * k + 1] = k;
+        P0.slot[k] = sl;
+        P0.samp[k] = smp != 0;
+        P0.m1[k] = smp != 0 && q_draft_default();  // M1 variant of the default (a request that opts out captures its graph lazily)
         if (smp) smask |= 1 << sl;
-        if (P.m1[k]) m1mask |= 1 << sl;
+        if (P0.m1[k]) m1mask |= 1 << sl;
         ++k;
       }
-      P.n = k;
-      P.rows = 2 * k;
+      P0.n = k;
+      // BR: the (T, chain steps) patterns of the common row mixes (MTP K = 2 for two sequences at 2 / 3 sequences: pattern 0 = every sequence at K = 1 is the default graph); PLD mixes are captured lazily
+      std::vector<std::vector<std::pair<int, int>>> pats = {{}};
+      if (br_warm_wanted() && m1mask == 0) {
+        if (k == 2) pats = {{}, {{3, 1}, {3, 1}}, {{2, 0}, {3, 1}}, {{3, 1}, {2, 0}}};
+        if (k == 3) pats = {{}, {{3, 1}, {3, 1}, {2, 0}}, {{3, 1}, {2, 0}, {3, 1}}, {{2, 0}, {3, 1}, {3, 1}}};
+      }
+      for (const auto& pv : pats) {
+      BPlan P = P0;
+      int Tw[4] = {2, 2, 2, 2}, cw[4] = {0, 0, 0, 0}, r0 = 0;
+      for (size_t i = 0; i < pv.size(); ++i) Tw[i] = pv[i].first, cw[i] = pv[i].second;
+      for (int i = 0; i < k; ++i) {
+        P.T[i] = Tw[i];
+        P.row0[i] = r0;
+        for (int t = 0; t < Tw[i]; ++t) P.row_group[r0 + t] = i;
+        r0 += Tw[i];
+        g_br_chk[i] = cw[i];
+      }
+      for (int i = k; i < 4; ++i) g_br_chk[i] = 0;
+      P.rows = r0;
       bplan_ = P;
       qb_cur_ = qsa_onepass_b_on();
       for (int sv = scr_ready_ ? 1 : 0; sv >= 0; --sv) {  // SH2: the screened variant and the full-head variant (a plan with an ineligible slot) are both warmed
-      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10) | (sv ? 1 << 15 : 0) | (qb_cur_ ? 1 << 16 : 0);
+      const int key = mask | (smask << 4) | (variant ? 256 : 0) | (m1mask << 10) | (sv ? 1 << 15 : 0) | (qb_cur_ ? 1 << 16 : 0) | (br_pat_id(br_pat(k, Tw, cw)) << 17);
       ScrScope scr_scope_(scr_cur_, sv != 0);
       if (bgraphs_.count(key)) continue;
       cudaGraph_t g;
@@ -826,6 +1127,8 @@ void Engine::batch_warm(int nd) {
       cudaGraphDestroy(g);
       bgraphs_.emplace(key, e);
       bstats_.captured += 1;
+      }
+      for (int i = 0; i < 4; ++i) g_br_chk[i] = 0;
       }
     }
   }
@@ -846,6 +1149,17 @@ std::map<std::string, double> Engine::batch_stats() {
   r["pf_end_ms"] = bstats_.pf_end_ms;
   r["pf_finishes"] = (double)bstats_.pf_finishes;
   r["pf_finish_ms"] = bstats_.pf_finish_ms;
+  r["br_on"] = (double)br_mode();  // BR counters (cycles with a non-default row pattern, sequence-cycles by rows, PLD sequence-cycles / drafts / accepted, chained sequence-cycles, lazy captures)
+  r["br_cyc"] = (double)g_br.cyc;
+  r["br_seqcyc"] = (double)g_br.seqcyc;
+  r["br_pld_seq"] = (double)g_br.pld_seq;
+  r["br_pld_drafts"] = (double)g_br.pld_drafts;
+  r["br_pld_acc"] = (double)g_br.pld_acc;
+  r["br_chain_seq"] = (double)g_br.chain_cyc;
+  for (int t = 2; t <= 8; ++t) r["br_T" + std::to_string(t)] = (double)g_br.hist[t];
+  r["br_patterns"] = (double)g_br_pat.size();
+  r["br_lazy_cap"] = (double)g_br.lazy_cap;
+  r["br_lazy_ms"] = g_br.lazy_ms;
   return r;
 }
 

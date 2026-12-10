@@ -16,10 +16,11 @@ ap.add_argument("--specs", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--max-model-len", type=int, default=65700)
 ap.add_argument("--chunk", type=int, default=4096)
+ap.add_argument("--kv-gib", type=float, default=3.0)  # TC1: 6 for the 128K prompts
 a = ap.parse_args()
 llm = LLM(model="/model", quantization="modelopt_mixed", trust_remote_code=True, max_model_len=a.max_model_len, max_num_seqs=1,
           max_num_batched_tokens=a.chunk, enable_prefix_caching=False, kv_cache_dtype="bfloat16", enforce_eager=True,
-          gpu_memory_utilization=0.45, kv_cache_memory_bytes=3 * 1024**3, limit_mm_per_prompt={"image": 0, "video": 0},
+          gpu_memory_utilization=0.45, kv_cache_memory_bytes=int(a.kv_gib * 1024**3), limit_mm_per_prompt={"image": 0, "video": 0},
           moe_backend=a.moe_backend, enable_flashinfer_autotune=False)
 res = {}
 for spec in a.specs.split(","):

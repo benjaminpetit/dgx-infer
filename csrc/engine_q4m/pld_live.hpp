@@ -23,6 +23,7 @@ struct PldCfg {
   bool fp2 = true;     // DGXI_PLD_FP2 (default 1): after 2 consecutive PLD cycles that accepted no draft, require L >= 24 until one accepts
   int mtp_minlen = 8;   // PLD2: DGXI_PLD_MTP_MINLEN: minimum total match length L of a PLD cycle inside the MTP solo cycle (P2.0 shadow walk: L8 m7 +4.0 % edit set, L12 +3.1 %)
   int mtp_lowm = 7;     // PLD2 (EXPERIMENTAL, default 7 = no-op; the shadow showed it does not pay): DGXI_PLD_MTP_LOWM: width cap (drafts) of a proposal with L < 12 (history function, exact-safe)
+  bool skipchain = false;  // PC: DGXI_PLD_MTP_SKIPCHAIN=1 (default OFF): a PLD cycle of the MTP solo cycle omits its chain steps when the next cycle is predicted to be PLD again (history only); a stand-alone chain launch + sync follows if it is not
   bool mtp = false;    // PLD2: DGXI_PLD_MTP=1 (default OFF in stage PLD2): PLD cycles inside the MTP solo cycle (sampled requests, greedy-with-penalties, hand-offs; M1-off sequences only)
 };
 inline PldCfg& pld_cfg_mut() {  // env at first use; the test seam pld_set (bindings) changes it between runs of a single-threaded gate
@@ -34,6 +35,7 @@ inline PldCfg& pld_cfg_mut() {  // env at first use; the test seam pld_set (bind
     if (const char* e = std::getenv("DGXI_PLD_SKIP")) k.skip = e[0] != '0';
     if (const char* e = std::getenv("DGXI_PLD_FP2")) k.fp2 = e[0] != '0';
     if (const char* e = std::getenv("DGXI_PLD_MTP")) k.mtp = e[0] == '1';  // PLD2
+    if (const char* e = std::getenv("DGXI_PLD_MTP_SKIPCHAIN")) k.skipchain = e[0] == '1';
     if (const char* e = std::getenv("DGXI_PLD_MTP_MINLEN")) k.mtp_minlen = std::max(3, std::atoi(e));
     if (const char* e = std::getenv("DGXI_PLD_MTP_LOWM")) k.mtp_lowm = std::max(1, std::min(7, std::atoi(e)));
     return k;
@@ -48,6 +50,14 @@ struct PldMtpSt {
   int off_acc[8] = {0}, off_try[8] = {0};
   long kh[9] = {0};
   long mtp_cyc = 0;
+  // PC (chain skip): history-only predictor of "the next cycle is PLD again" (counts per context: 0 = the cycle before was not PLD, 1 = it was) and the skip bookkeeping.
+  // sk_ncyc / sk_slot: the cycle (S.n_cycles after it) that left its chain steps unlaunched; valid only for the very next cycle of the same sequence in the same slot.
+  long pp[2] = {0, 0}, pt[2] = {0, 0};
+  long ev_ncyc = -1;  int ev_ctx = 0, ev_slot = -1;  // the last cycle was PLD: n_cycles after it, its context, slot
+  long sk_ncyc = -1;  int sk_slot = -1;
+  long sk_n = 0, sk_flush = 0;  // counters: chains skipped, stand-alone chain launches
+  bool prev_pld = false;
+  double bp_s = 0, bp_t = 0;  // BR (batched row allocator): PLD drafts accepted / trials (a rejection counts as a trial) of this request's batched PLD rows
 };
 
 class PldLive {

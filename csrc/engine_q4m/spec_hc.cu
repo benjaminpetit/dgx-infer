@@ -3,6 +3,7 @@
 
 #include "engine_q4m/fast_common.cuh"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/tc_rows_dispatch.hpp"  // TC1
 
 namespace q4m {
 namespace {
@@ -141,9 +142,12 @@ __global__ void __launch_bounds__(256) rhc_up_mix_kernel(const RHcArgs a) {
 }  // namespace
 
 void rhc_down(const RHcArgs& a, cudaStream_t s) {
+  if (tc_rows_on() && tc_try_rhc_down(a, s)) return;  // TC1
   const int nrows = a.inject ? NR : NLOW;
   launch_pdl(rhc_down_kernel, dim3((nrows + 7) / 8, 4), dim3(256), 0, s, a);
 }
-void rhc_up_mix(const RHcArgs& a, cudaStream_t s) { launch_pdl(rhc_up_mix_kernel, dim3(H / 16), dim3(256), 0, s, a); }
+void rhc_up_mix(const RHcArgs& a, cudaStream_t s) {
+  if (tc_rows_on() && tc_try_rhc_up(a, s)) return;  // TC1
+  launch_pdl(rhc_up_mix_kernel, dim3(H / 16), dim3(256), 0, s, a); }
 
 }  // namespace q4m

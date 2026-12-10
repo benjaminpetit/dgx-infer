@@ -15,6 +15,7 @@
 
 #include "engine_q4m/engine.hpp"
 #include "engine_q4m/dflash_sample.hpp"  // S3
+#include "engine_q4m/tc_rows.hpp"  // TC1
 // ---- LX begin
 #include <map>
 namespace q4m {
@@ -762,6 +763,7 @@ NB_MODULE(_dgxi_q4m, m) {
         if (mtp_minlen > 0) c.mtp_minlen = std::max(3, mtp_minlen);  // PLD2: threshold of the MTP PLD cycles (0 = unchanged)
       }, nb::arg("on"), nb::arg("minlen") = 12, nb::arg("maxm") = 7, nb::arg("skip") = true, nb::arg("fp2") = true, nb::arg("mtp") = -1, nb::arg("mtp_minlen") = 0)
       .def("spec_pld_force", [](PyEngine& p, int m) { p.e->spec_pld_force(m); }, nb::arg("m"))  // PLD2 warm-up / test seam (one shot)
+      .def_static("pld_skipchain", [](int on) { if (on >= 0) q4m::pld_cfg_mut().skipchain = on != 0; return q4m::pld_cfg().skipchain; }, nb::arg("on") = -1)  // PC test seam (A/B in one process; takes effect at the next cycle)
       .def_static("pld_mtp_on", []() { return q4m::pld_cfg().mtp; })
       .def_static("pld_on", []() { return q4m::pld_cfg().on; })  // PLD1: the C++ switch (env DGXI_PLD), for the server warm-up decision
       .def_static("pld_skip", []() { return q4m::pld_cfg().skip; })
@@ -1441,6 +1443,7 @@ NB_MODULE(_dgxi_q4m, m) {
   }, nb::arg("min_bytes") = 0);
   m.def("set_q_draft_default", [](bool on) { q4m::set_q_draft_default(on); }, nb::arg("on"));  // M1: process-wide default of SpecOpts.q_draft (env DGXI_SPEC_Q=0 at start)
   m.def("q_draft_default", []() { return q4m::q_draft_default(); });
+  m.def("tc_rows_on", []() { return q4m::tc_rows_on(); });  // TC1: DGXI_TC_ROWS=1 (read once per process)
   // K2: sample_rows launches built on the multi-block chain / on the single-block fallback, as [chain, fallback] (a synthetic seam must show 0 fallbacks)
   m.def("sampler_counts", []() {
     unsigned long long c = 0, f = 0;

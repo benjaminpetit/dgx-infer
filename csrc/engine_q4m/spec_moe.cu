@@ -18,6 +18,7 @@
 
 #include "engine_q4m/fast_common.cuh"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/tc_rows_dispatch.hpp"  // TC1
 
 namespace q4m {
 namespace {
@@ -751,11 +752,13 @@ void launch_gu_t(const RMoeArgs& a, cudaStream_t s) {
   throw std::runtime_error("rmoe_gate_up: T must be 1..8");
 }
 void rmoe_gate_up(const RMoeArgs& a, cudaStream_t s) {
+  if (tc_rows_on() && tc_try_rmoe_gate_up(a, s)) return;  // TC1
   if (a.bf16_experts && a.fp4_experts) launch_gu_t<true, true>(a, s);
   else if (a.bf16_experts) launch_gu_t<true>(a, s);
   else launch_gu_t<false>(a, s);
 }
 void rmoe_down_combine(const RMoeArgs& a, cudaStream_t s) {
+  if (tc_rows_on() && tc_try_rmoe_down(a, s)) return;  // TC1
   if (a.bf16_experts && a.fp4_experts) return launch_dn_t<true>(a, s);
   if (a.bf16_experts) {
     const size_t smem = dnbf_smem(a.T);

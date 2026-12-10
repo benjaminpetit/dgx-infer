@@ -29,6 +29,7 @@ for S in "$@"; do
     mtpk)    DGXI_SPEC_DRAFTER=mtp python3 tools/q4m_cuda/q4m_mtpk_bench.py --model /model --dv-order $DVO --tag $TAG --prompts ${PROMPTS:-strata128,l16k,l48k} --mode ${MODES:-sampled,greedy} --cfg ${CFG:-k1:1,k2:2,k3:3,k4:4,k5:5,k6:6,k7:7} --reps ${REPS:-3} --max-seq ${MAXSEQ:-90112} --out $O/${TAG}_mtpk${PTAG:-}.json ;;
     e2e_smoke) DGXI_SPEC_DRAFTER=mtp python3 $D/pld2_gates.py --model /model --mode e2e --n 200 --n-tok 12 --e2e-only 0 --dv-order $DVO --out $O/${TAG}_e2e_smoke.json ;;
     speed)   DGXI_SPEC_DRAFTER=mtp python3 $D/pld2_gates.py --model /model --mode speed --seeds ${SEEDS:-10} --minlen ${MINLEN:-8} ${SPROMPTS:+--prompts $SPROMPTS} --dv-order $DVO --out $O/${TAG}_speed${SOFFTAG:-}.json ;;
+    pcab)    DGXI_SPEC_DRAFTER=mtp python3 $D/pld2_gates.py --model /model --mode pcab --seeds ${SEEDS:-10} --minlen ${MINLEN:-8} ${SPROMPTS:+--prompts $SPROMPTS} --dv-order $DVO --out $O/${TAG}_pcab${SOFFTAG:-}.json ;;
     entropy) DGXI_SPEC_DRAFTER=mtp python3 $D/pld2_gates.py --model /model --mode entropy --dv-order $DVO --out $O/${TAG}_entropy.json ;;
     sampcheck) DGXI_SPEC_DRAFTER=mtp python3 $D/pld2_gates.py --model /model --mode sampcheck --dv-order $DVO --out $O/${TAG}_sampcheck.json ;;
     mtpk80)  DGXI_SPEC_DRAFTER=mtp python3 tools/q4m_cuda/q4m_mtpk_bench.py --model /model --dv-order $DVO --tag $TAG --prompts l80k --mode sampled --cfg k1:1,k2:2,k3:3,k4:4,k5:5,k6:6,k7:7 --reps 2 --max-seq 90112 --out $O/${TAG}_mtpk80.json ;;

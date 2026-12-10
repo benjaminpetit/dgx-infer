@@ -17,6 +17,7 @@
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_ctx.hpp"
 #include "engine_q4m/spec.hpp"
+#include "engine_q4m/tc_rows.hpp"  // TC1
 #include "engine_q4m/spec_ctx.hpp"
 
 #include "engine_q4m/ple_q4m_stage.hpp"  // PLE offload
@@ -278,10 +279,19 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     ga.core = B.core;
     rgdn_rec(ga, s);
   PROF("gdn_rec");
-    rgnorm_rows(B.core, B.z, 4096, g.norm_w.as<bf16>(), c_.eps, B.oq, T, s);  // the gated norm + qdq once per row, not once per CTA
+    const bool tc1 = tc_rows_on();  // TC1: the TC kernel takes the raw core rows and runs the gated norm + MXFP8 codes itself
+    if (!tc1) rgnorm_rows(B.core, B.z, 4096, g.norm_w.as<bf16>(), c_.eps, B.oq, T, s);  // the gated norm + qdq once per row, not once per CTA
     RGemvParams o = base();
     o.K = 4096;
-    o.xq = B.oq;
+    if (tc1) {
+      o.x = B.core;
+      o.pro = PRO_GDNNORM;
+      o.z = B.z;
+      o.gnorm_w = g.norm_w.as<bf16>();
+      o.eps = c_.eps;
+    } else {
+      o.xq = B.oq;
+    }
     o.xstride = 4096;
     o.nseg = 1;
     o.seg[0] = rseg(g.out, EPI_COMBINE, B.attn_out, H);
@@ -386,7 +396,7 @@ void Engine::spec_launch_layer_rows(int T, int L, const bf16* Xin, bf16* Xout, c
     o.K = 4096;
     o.x = B.ao;
     o.xstride = 4096;
-    if (!mtp) {  // MXFP8 o_proj: the activation qdq once per row, not once per CTA (the drafter's o_proj is BF16 and takes the raw rows)
+    if (!mtp && !tc_rows_on()) {  // TC1: the TC path makes the MXFP8 codes of the raw rows itself. MXFP8 o_proj: the activation qdq once per row, not once per CTA (the drafter's o_proj is BF16 and takes the raw rows)
       rquant_rows(B.ao, 4096, B.oq, T, 4096, s);
       o.xq = B.oq;
     }
@@ -907,7 +917,18 @@ bool Engine::pf_step_begin() {
   vis_inject(const_cast<bf16*>(pf_handle().X), pos_, n, 0);  // phase V: the image rows of the chunk take the vision features (no-op for text)
   if (ple_ && c0 + n < T) {  // PLE offload: the chunk after this one is gathered while this one computes
     const int64_t cx[2] = {c0 + n >= 2 ? prompt[c0 + n - 2] : (int64_t)ple_ctx_[1], prompt[c0 + n - 1]};
-    ple_pf_ahead(prompt, (size_t)(c0 + n), pf_step_rows(o, T, CH, c0 + n), cx);
+    // PF1: the read-ahead costs 2 - 25 ms of host time (id hashing, the sidecar prefetch, the gather job); issued here it leaves the GPU idle right after the embedding.
+    // Deferred, it runs after the first layers of the step are queued (same chunk, same buffers: pf_ple of layer 2 pops this chunk's job and the next job takes the other buffer).
+    static const bool defer = std::getenv("DGXI_PF_DEFER_AHEAD") && std::string(std::getenv("DGXI_PF_DEFER_AHEAD")) == "1";
+    if (defer) {
+      R.ahead_pend = true;
+      R.ahead_from = (size_t)(c0 + n);
+      R.ahead_n = pf_step_rows(o, T, CH, c0 + n);
+      R.ahead_cx[0] = cx[0];
+      R.ahead_cx[1] = cx[1];
+    } else {
+      ple_pf_ahead(prompt, (size_t)(c0 + n), pf_step_rows(o, T, CH, c0 + n), cx);
+    }
   }
   R.sn = n;
   R.sL = 0;
@@ -919,7 +940,12 @@ bool Engine::pf_step_layers(int k) {
   SpecRun& R = spec_->run;
   if (!R.in_step) throw std::runtime_error("pf_step_layers: no step in flight");
   df_ptap_ = spec_->df;  // S2: the tap hook follows the bound slot (another slot's prefill step or a decode round may run between slices)
-  return pf_chunk_layers(R.sub, pos_, R.sn, R.sL, k);
+  const bool done = pf_chunk_layers(R.sub, pos_, R.sn, R.sL, k);
+  if (R.ahead_pend && R.sL >= c_.ple_layer + 1) {  // PF1: the PLE layer of this step is queued, the next chunk's read-ahead can start
+    R.ahead_pend = false;
+    ple_pf_ahead(R.prompt, R.ahead_from, R.ahead_n, R.ahead_cx);
+  }
+  return done;
 }
 
 bool Engine::pf_step_end() {
@@ -1154,8 +1180,37 @@ std::vector<int32_t> Engine::spec_cycle() {
       pm = std::min(pm, std::max(0, S.last.max_new - S.last.gen - 1));  // drafts beyond the tokens still to be emitted can only be cut off
     }
   }
+  // ---- PC (DGXI_PLD_MTP_SKIPCHAIN): bookkeeping of the history-only predictor, and the stand-alone chain launch when the previous PLD cycle left its chain steps out and this cycle is not PLD.
+  // The skipped chain would have run right after that cycle's verify graph on exactly this device state, so after the flush every draft, n_prod and T_next equal the unskipped run's (exact).
+  if (S.pst.ev_ncyc == S.n_cycles && S.pst.ev_slot == cur_) {
+    (pm > 0 ? S.pst.pp : S.pst.pt)[S.pst.ev_ctx] += 1;
+    S.pst.ev_ncyc = -1;
+  }
+  if (S.pst.sk_ncyc >= 0) {
+    const bool valid = S.pst.sk_ncyc == S.n_cycles && S.pst.sk_slot == cur_;
+    S.pst.sk_ncyc = -1;
+    if (valid && pm == 0 && Kt > 1) {
+      const bool shortp2 = sel_short_ && cfg_.max_seq / 4 + 1 > QSA_ONCHIP_MAX_NB && S.last.pos + 24 < 65536;
+      const int vb2 = shortp2 ? 256 : 0;
+      SelLongGuard sel_guard2(!shortp2);
+      if (ple_) ple_early_issue(S.dev, 0, f.s);
+      for (int i = 1; i < Kt; ++i) {
+        spec_run_graph(100 + vb2, o.graph, &Engine::spec_launch_chain, 0);
+        if (ple_) ple_early_issue(S.dev, i, f.s);
+      }
+      CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
+      if (ple_) ple_early_poll(Kt);
+      CUDA_CHECK(cudaStreamSynchronize(f.s));
+      S.last = *S.host;
+      S.T_next = 1 + gate_n(S.last, std::min(S.last.n_prod, S.K_next), o.tau > 0 ? o.tau : 0.0);
+      S.pst.sk_flush += 1;
+    }
+  }
   const int T = pm > 0 ? 1 + pm : std::max(2, std::min(S.T_next, 8));
   const SpecDev before = S.last;
+  // predicted continuation: only history (counts of earlier PLD -> PLD / PLD -> other transitions of this request); break-even is about 0.3 (chain 1.4 ms against a flush's extra sync)
+  const int pctx = S.pst.prev_pld ? 1 : 0;
+  const bool skipc = pm > 0 && Kt > 1 && pld_cfg().skipchain && 10 * (S.pst.pp[pctx] + 1) >= 3 * (S.pst.pp[pctx] + S.pst.pt[pctx] + 2);
   if (pm > 0) {
     std::memcpy(S.pcfg + 4, pd, (size_t)pm * 4);
     CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<char*>(S.dev) + offsetof(SpecDev, draft), S.pcfg + 4, (size_t)pm * 4, cudaMemcpyHostToDevice, f.s));
@@ -1182,7 +1237,7 @@ std::vector<int32_t> Engine::spec_cycle() {
     ple_verify_post_launch(T);
     ple_early_issue(S.dev, 0, f.s);  // early staging: the state after the verify graph (new pending token, first draft)
   }
-  for (int i = 1; i < Kt; ++i) {
+  for (int i = 1; i < Kt && !skipc; ++i) {
     spec_run_graph(100 + vb + (spec_m1_on(S) ? 1024 : 0), o.graph, &Engine::spec_launch_chain, 0);
     if (ple_) ple_early_issue(S.dev, i, f.s);
   }
@@ -1208,6 +1263,17 @@ std::vector<int32_t> Engine::spec_cycle() {
   S.n_tokens += (int64_t)out.size();
   S.n_rows += T;
   S.ms_cycles += ms_since(t0);
+  if (pm > 0) {  // PC
+    S.pst.ev_ncyc = S.n_cycles;
+    S.pst.ev_ctx = pctx;
+    S.pst.ev_slot = cur_;
+    if (skipc && !S.done) {
+      S.pst.sk_ncyc = S.n_cycles;
+      S.pst.sk_slot = cur_;
+      S.pst.sk_n += 1;
+    }
+  }
+  S.pst.prev_pld = pm > 0;
   if (S.pld) S.pld->commit(out.data(), (int)out.size(), pm);  // PLD2: the history sees the tokens of every cycle type
   // PLD2: auto-K must not learn from PLD cycles. Their reached / accepted row counts (device counters, cumulative) go to the offsets, which the estimate below subtracts; a PLD cycle
   // leaves K_next unchanged (the hysteresis sees MTP cycles only).
@@ -1315,6 +1381,10 @@ std::map<std::string, double> Engine::spec_stats() {
     r["pld_flush"] = (double)S.pld->flush();
     r["pld_trans"] = (double)S.pld->trans();
   }
+  r["pc_skip"] = (double)S.pst.sk_n;  // PC: chains skipped / stand-alone chain launches / PLD -> PLD, PLD -> other transitions
+  r["pc_flush"] = (double)S.pst.sk_flush;
+  r["pc_pp"] = (double)(S.pst.pp[0] + S.pst.pp[1]);
+  r["pc_pt"] = (double)(S.pst.pt[0] + S.pst.pt[1]);
   r["mtp_cyc"] = (double)S.pst.mtp_cyc;  // PLD2: MTP cycles (no PLD) and their K histogram
   for (int k = 1; k <= 7; ++k) r["kh" + std::to_string(k)] = (double)S.pst.kh[k];
   r["tok_per_cycle"] = S.n_cycles ? (double)S.n_tokens / (double)S.n_cycles : 0.0;

@@ -1,0 +1,34 @@
+# TC1: row-invariant tensor-core kernels in the engine, stage 1 (TMAX 8, verify + T = 1 decode)
+
+Owner decision 2026-12-10: integrate the TC kernels of `docs/qwen4_tc_rows_proto.md`; ship (default ON) only if the noise band, the recipe quality gate and tool-eval-bench hold. Branch `worktree-agent-a424329a25bc4e274` (main 0645c5e). Switch `DGXI_TC_ROWS=1` (default OFF; read once per process). Results go to the "TC1" section of `docs/qwen4_results.md`.
+
+**Outcome (2026-12-10, `docs/qwen4_results.md` TC1):** exactness and the noise band pass (short, fp8, 24K-128K, needles), tool-eval-bench 87 / 95 unchanged, the recipe gate fails by one greedy code item that is item noise (sampled pass rate 10 / 16 with and without TC). Speed is mixed (slower at 1-5 rows, faster at 7-8 and in 4-sequence batches). Recommendation: keep `DGXI_TC_ROWS` off by default; take the kernels into stage 2 (TMAX 16). Deviation from D1: the first direct 4-byte fragment loads were too slow; the weights stream through a per-warp cp.async + ldmatrix ring (same fragments, bitwise the prototype). Deviation from D4: MXFP8 codes come from a pre-pass, not a per-CTA prologue.
+
+## 1. Design decisions
+
+| # | decision | why |
+|---|---|---|
+| D1 | **No repack, no second weight copy.** The TC kernels read every matrix in its checkpoint layout. The MMA fragments are loaded directly: per k step a lane needs 4 bytes at byte 4q and 16 + 4q of rows g and g + 8 (the same 32-byte pattern for nvf4 k64, mxf8 k32 and bf16 k16). Each warp load touches whole 32 B sectors (the a0 and a2 halves of a row step share a sector), so DRAM traffic is the byte floor. | The fragments are **bitwise the prototype's** (its repack is the same permutation), so the prototype's numerics and evidence carry over unchanged. The prefill (`pf_q4m_*`) is untouched (numerics and code), memory +0. Risk: more load instructions (4 B instead of 16 B per lane); measured in step 1 against the prototype; fallback cp.async + ldmatrix staging (same fragments), last resort a repack of the 1.5 GB non-expert weights only. |
+| D2 | **Dispatch inside the existing launchers** (`gemv`, `rgemv`, `hc_down/up_mix`, `rhc_down/up_mix`, `moe_gate_up/down_combine`, `rmoe_gate_up/down_combine`, the SH2 screen-head recompute): when the switch is on and the call's weights are registered main-model weights, the launcher calls the TC kernel; otherwise the old code runs unchanged. The engine registers the main-model weight pointers at load. | No caller refactor; every path (T = 1 decode, solo verify, batched verify, DFlash verify, PLD, logprobs path) switches together, so spec == non-spec stays bitwise by construction. The drafters (MTP, DFlash) are not registered and keep their numerics (they cannot change the output). |
+| D3 | **Same kernel instantiation for T = 1..8** (one n8 tile of rows; rows >= T are zero columns). RN accumulation (every MMA from C = 0, IEEE add) for all three MMA kinds, frozen; fixed K order and fixed split-K per matrix, independent of T. | Row invariance by construction (prototype 2.1 / 2.2). |
+| D4 | **Formats and quantisers unchanged**: NVFP4 W4A4 with `nvfp4_quant_group_codes` and the static input scales (h requantised with the down input scale = `build_hs`), MXFP8 codes from `mxfp8_quant_lane`, BF16 activations as is. All epilogues (GDN conv, combine, argmax, MoE combine, HC mix, silu, gates) keep the production expressions. Activation quantisation stays in the kernel prologue (as today); the two verify call sites that pass pre-quantised bf16 `xq` (GDN out_proj, o_proj) pass the raw rows in TC mode (a qdq bf16 value does not identify the code / scale pair). | Owner rule: no lossy change. |
+| D5 | **SH2 screening head**: the exact recompute of the candidate logits (K-R) must give the TC lm_head value. If the probe shows that an MMA output element is independent of the other A rows (the prototype tested B columns only), the recompute runs the candidate row through the same MMA sequence with the other 15 rows zero; otherwise it recomputes the candidate's 16-row tile. The certification bound is re-checked with `DGXI_SCREEN_CHECK=1`. | Default-ON SH2 must stay exact. |
+| D6 | HC: keep the prototype's in-CTA norm first; hoist the per-row norm only if the step-7 speed numbers say it matters. | Smallest first. |
+
+Prefill: unchanged. Prefill numerics already differ from decode numerics (own GEMM path); the KV / state it produces is "the reference numerics" in the same sense as today. Prefix cache and chunk invariance are prefill-only properties and stay bitwise.
+
+## 2. Steps and gates (each step committed on the branch)
+
+1. **Kernels** (`csrc/engine_q4m/tc_rows_k.cuh`, natural layout, included by the engine and by `tools/q4m_cuda/tc_rows_bench.cu`). Bench gate: every TC kernel bitwise equal to the prototype kernel on the real layer weights (so all prototype evidence applies), row-invariant T = 1..8, speed within 5 % of the prototype at T = 1 / 4 / 8 (else D1 fallback). A-row probe for D5.
+2. **Engine integration**: `tc_rows.cu` (launchers, registry, switch), dispatch hooks, `xq` call sites, bindings (`tc_rows_on`). Gate: build; T = 1 greedy coherent; Q5 G1 / G2 rows (verify row t == T = 1 step, bitwise) with TC ON; with TC OFF everything bitwise as main (spot: greedy dumps identical to a main build).
+3. **SH2 recompute** (D5); gate: probe set 0 mismatches against the full TC head, check mode 0 violations.
+4. **Exactness gates with TC ON**: Q5 G1 / G2 / G3 (MTP and DFlash), S2 exact, PLD1 / A2 exact sets, `q4m_conc_engine.py greedy` (4 slots) and `sampbatch`, M1 sampled dumps spec vs non-spec.
+5. **Noise band** (kill criterion): Q2.5 teacher-forced band (p0-p4, 320 steps, bf16 KV and fp8 KV) of the TC engine against the stored vLLM rows; Q4-LC long prompts (l2k-l64k, pooled with the paired bootstrap); 24-128K band as phase 8.5 (vLLM cutlass / auto rows at l24k-l128k made with the qwen4 vLLM image if they do not exist yet) and needles 32K / 64K / 128K. Pass = TC inside vLLM's self-noise band on the same rules as the original gates; also reported: TC vs OFF on the same metrics.
+6. **Quality**: recipe `gate_quality.py`, tool-eval-bench hardmode think off / on (vs 87 / 95), per-scenario diffs; own server on :8001 (production :8000 untouched).
+7. **Speed**: verify step ms at T = 2..8 (engine bench), single-stream tok/s, c4 aggregate (recipe bench + agent turns), TC ON vs OFF same build.
+
+Kill: if step 5 fails and the cause is not a fixable bug, stop and report. Default ON is recommended only if 4-7 all pass.
+
+## 3. Box
+
+Work dir `~/src/dgx-infer-q4m-tc1` (rsync of this worktree), build `tools/q4m_ref/build.sh` (CPU only), GPU via `tools/q4m_cuda/run_gpu_conc.sh` (flock, < 45 min per window), model `~/models/qwen4-35b-a3b-nvfp4-lil-mtp1207`. Production server and containers of others untouched.

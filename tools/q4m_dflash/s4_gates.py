@@ -119,6 +119,7 @@ def do_serve(a):
     ref = json.load(open(a.ref))
     n = ref["n"]
     kw = {"max_seq": 65536}
+    kw.update(json.loads(os.environ.get("PF_OPTS", "{}")))  # PF: e.g. {"compute_chunk": 8192} (default: the engine's own default, 1024-row steps)
     eng = q.ServeEngine.load(a.model, kw)
     eng.set_cache_budget(float(a.cache_gib))
     res = dict(convs=[], gates=[])

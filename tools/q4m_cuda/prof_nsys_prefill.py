@@ -92,7 +92,10 @@ def main():
         subprocess.run([NSYS, "export", "--type", "sqlite", "--force-overwrite", "true", "-o", db, a.rep], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     con = sqlite3.connect(db)
     ks = con.execute("select k.start,k.end,s.value,k.gridX*k.gridY*k.gridZ from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.demangledName order by k.start").fetchall()
-    nv = con.execute("select start,end,text from NVTX_EVENTS where text is not null").fetchall()
+    try:
+        nv = con.execute("select start,end,text from NVTX_EVENTS where text is not null").fetchall()
+    except sqlite3.OperationalError:
+        nv = []  # PF: captures without NVTX
     t0, t1 = ks[0][0], max(k[1] for k in ks)
     wall = t1 - t0
     run = ks[0][0]

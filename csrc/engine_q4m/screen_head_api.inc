@@ -51,6 +51,7 @@ void scr_select(const ScrArgs& a, cudaStream_t s) {
 }
 
 void scr_recompute(const ScrArgs& a, cudaStream_t s) {
+  if (tc_rows_on() && tc_try_scr_recompute(a, s)) return;  // TC1
   const size_t smem = (size_t)a.T * (2048 + 2048 / 32 * 8) * sizeof(bf16);
   launch_pdl(scr_recompute_kernel, dim3(SCR_G), dim3(256), smem, s, a);
 }

@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <stdexcept>
 
 #include "engine_q4m/engine.hpp"
@@ -18,6 +20,13 @@ std::string lname(int L, const char* tail) {
   char b[64];
   std::snprintf(b, sizeof b, "L%02d.%s", L, tail);
   return b;
+}
+// PF4 (DGXI_PF_BM64 bitmask: 1 HC down, 2 HC mix, 4 small BF16 GEMMs (GDN b/a, QSA indexer, router), 8 shared expert, 16 out_proj, 32 in-proj, 64 PLE): CTA row tile 64 instead of the
+// auto choice (128 once the grid has enough tiles); per-row results do not depend on BM
+constexpr int PF_HC_BLOCK_MAX = 1024;
+int pf_bm_site(int bit) {
+  static const int m = std::getenv("DGXI_PF_BM64") ? std::atoi(std::getenv("DGXI_PF_BM64")) : 0;
+  return (m & bit) ? 64 : 0;
 }
 PgSeg seg_of(const Linear& l, bf16* y, int ldy) {
   PgSeg sg;
@@ -40,7 +49,7 @@ struct Engine::PfImpl {
   Engine::PfOpts opts;
   int C = 0;
   DeviceBuffer slab;
-  bf16 *X, *Xm, *xn, *lowrank, *inj, *bi, *mix, *ba, *conv, *ql, *kl, *b4a, *b4b, *b4c, *iq, *blk, *rlog, *sgl, *y, *sd, *hsh, *mout, *rout;
+  bf16 *X, *Xm, *xn, *xnb, *lowrank, *inj, *bi, *mix, *ba, *conv, *ql, *kl, *b4a, *b4b, *b4c, *iq, *blk, *rlog, *sgl, *y, *sd, *hsh, *mout, *rout;
   bf16 *ple_gvn, *ple_od;
   float *hc_part, *beta, *glog, *wts;
   uint8_t *biq, *bis, *oq, *os;
@@ -77,6 +86,7 @@ struct Engine::PfImpl {
     X = (bf16*)take(c * 8192 * 2);
     Xm = (bf16*)take(c * 8192 * 2);
     xn = (bf16*)take(c * 8192 * 2);
+    xnb = (bf16*)take((size_t)PF_HC_BLOCK_MAX * 8192 * 2);  // PF3: the HC row-block buffer
     lowrank = (bf16*)take(c * 256 * 2);
     inj = (bf16*)take(c * 4 * 2);
     bi = (bf16*)take(c * 2048 * 2);
@@ -216,39 +226,50 @@ std::map<std::string, double> Engine::pf_profile() {
 void Engine::pf_hc(const HcW& hc, const bf16* X, int T, bool quant) {
   PfImpl& P = *pf_;
   PF_SCOPE("pf_hc");
-  rms_gemma(X, T, S, H, H4, H, P.xn, H4, H, nullptr, hc.norm_w.as<float>(), true, c_.eps);
-  PgParams d;
-  d.M = T;
-  d.K = H4;
-  d.a = P.xn;
-  d.lda = H4;
-  d.seg[0] = seg_of(hc.down, P.lowrank, LOWRANK);
-  d.seg[0].silu4 = 1;
-  d.col0[1] = LOWRANK;
-  d.nseg = 1;
-  if (hc.inject.N) {
-    d.seg[1] = seg_of(hc.inject, P.inj, 4);
-    d.col0[2] = LOWRANK + 4;
-    d.nseg = 2;
+  // PF3 (DGXI_PF_HC_BLOCK = rows, e.g. 512): the four HC kernels (rms, down GEMM + reduce, mix GEMM) run per block of rows through one small xn buffer (rows x 16 KiB), so that
+  // xn, the split-K partials and the low-rank rows stay in the L2 between the kernels (the full-chunk passes write and re-read 3 x 66 MB per module at 4096 rows). Per-row results
+  // are independent of the row count of a call (rms per (row, stream), GEMM k order fixed, split-K fixed), so the output is bitwise the same.
+  static const int hcb = std::getenv("DGXI_PF_HC_BLOCK") ? std::atoi(std::getenv("DGXI_PF_HC_BLOCK")) : 0;
+  const int RB = (hcb > 0 && !tap_ && P.xnb) ? std::min(std::max(hcb, 64) / 64 * 64, PF_HC_BLOCK_MAX) : T;
+  for (int r0 = 0; r0 < T; r0 += RB) {
+    const int n = std::min(RB, T - r0);
+    bf16* xnb = RB < T ? P.xnb : P.xn;
+    rms_gemma(X + (size_t)r0 * H4, n, S, H, H4, H, xnb, H4, H, nullptr, hc.norm_w.as<float>(), true, c_.eps);
+    PgParams d;
+    d.M = n;
+    d.K = H4;
+    d.a = xnb;
+    d.lda = H4;
+    d.seg[0] = seg_of(hc.down, P.lowrank + (size_t)r0 * LOWRANK, LOWRANK);
+    d.seg[0].silu4 = 1;
+    d.col0[1] = LOWRANK;
+    d.nseg = 1;
+    if (hc.inject.N) {
+      d.seg[1] = seg_of(hc.inject, P.inj + (size_t)r0 * 4, 4);
+      d.col0[2] = LOWRANK + 4;
+      d.nseg = 2;
+    }
+    d.split_k = 4;
+    d.part = P.hc_part;
+    d.bm = pf_bm_site(1);
+    pg_gemm(d, 0);
+    PgParams u;
+    u.M = n;
+    u.K = LOWRANK;
+    u.a = P.lowrank + (size_t)r0 * LOWRANK;
+    u.lda = LOWRANK;
+    u.seg[0] = seg_of(hc.up, nullptr, 0);
+    u.nseg = 1;
+    u.col0[1] = H4;
+    u.epi = PGE_HCMIX;
+    u.xn = xnb;
+    u.bi = P.bi + (size_t)r0 * H;
+    u.biq = quant ? P.biq + (size_t)r0 * H : nullptr;
+    u.bis = quant ? P.bis + (size_t)r0 * 64 : nullptr;
+    u.ldbis = 64;
+    u.bm = pf_bm_site(2);
+    pg_gemm(u, 0);
   }
-  d.split_k = 4;
-  d.part = P.hc_part;
-  pg_gemm(d, 0);
-  PgParams u;
-  u.M = T;
-  u.K = LOWRANK;
-  u.a = P.lowrank;
-  u.lda = LOWRANK;
-  u.seg[0] = seg_of(hc.up, nullptr, 0);
-  u.nseg = 1;
-  u.col0[1] = H4;
-  u.epi = PGE_HCMIX;
-  u.xn = P.xn;
-  u.bi = P.bi;
-  u.biq = quant ? P.biq : nullptr;
-  u.bis = quant ? P.bis : nullptr;
-  u.ldbis = 64;
-  pg_gemm(u, 0);
 }
 
 // ------------------------------------------------------------------------------------------------------------- GDN
@@ -273,6 +294,7 @@ void Engine::pf_gdn(int L, const LayerW& lw, int T, const bf16* X) {
     p.nseg = 2;
     p.col0[1] = 8192;
     p.col0[2] = 12288;
+    p.bm = pf_bm_site(32);
     pg_gemm(p, 0);
     PgParams b;
     b.M = T;
@@ -284,6 +306,7 @@ void Engine::pf_gdn(int L, const LayerW& lw, int T, const bf16* X) {
     b.nseg = 2;
     b.col0[1] = 32;
     b.col0[2] = 64;
+    b.bm = pf_bm_site(4);
     pg_gemm(b, 0);
   }
   const bool tp = tap_;
@@ -317,6 +340,7 @@ void Engine::pf_gdn(int L, const LayerW& lw, int T, const bf16* X) {
     p.Xres = X;
     p.inj = P.inj;
     p.Xout = P.Xm;
+    p.bm = pf_bm_site(16);
     pg_gemm(p, 0);
   }
 }
@@ -350,6 +374,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
     p.col0[1] = 8192;
     p.col0[2] = 8704;
     p.col0[3] = 9216;
+    p.bm = pf_bm_site(32);
     pg_gemm(p, 0);
     PgParams ix;
     ix.M = T;
@@ -359,6 +384,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
     ix.seg[0] = seg_of(q.idx, P.mix + 9216, LDM);
     ix.nseg = 1;
     ix.col0[1] = 640;
+    ix.bm = pf_bm_site(4);
     pg_gemm(ix, 0);
   }
   {
@@ -431,6 +457,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
     p.Xres = X;
     p.inj = P.inj;
     p.Xout = P.Xm;
+    p.bm = pf_bm_site(16);
     pg_gemm(p, 0);
   }
 }
@@ -454,6 +481,7 @@ void Engine::pf_moe(int L, const LayerW& lw, int T, const bf16* Xm, bf16* Xout) 
     p.nseg = 2;
     p.col0[1] = NE;
     p.col0[2] = NE + 1;
+    p.bm = pf_bm_site(4);
     pg_gemm(p, 0);
     router_topk(P.rlog, T, P.ids, P.wts);
   }
@@ -489,6 +517,7 @@ void Engine::pf_moe(int L, const LayerW& lw, int T, const bf16* Xm, bf16* Xout) 
     p.col0[2] = 2 * INTER;
     p.hbf = P.hsh;
     p.ldhbf = INTER;
+    p.bm = pf_bm_site(8);
     pg_gemm(p, 0);
     PgParams d;
     d.M = T;
@@ -498,6 +527,7 @@ void Engine::pf_moe(int L, const LayerW& lw, int T, const bf16* Xm, bf16* Xout) 
     d.seg[0] = seg_of(m.sh_down, P.sd, H);
     d.nseg = 1;
     d.col0[1] = H;
+    d.bm = pf_bm_site(8);
     pg_gemm(d, 0);
   }
   {
@@ -574,6 +604,7 @@ void Engine::pf_ple(bf16* X, int T, const std::vector<int64_t>& ids) {
   g.nseg = 2;
   g.col0[1] = H4;
   g.col0[2] = H4 + H;
+  g.bm = pf_bm_site(64);
   pg_gemm(g, 0);
   if (tap_) tap_kv("ple.kv_proj", P.mix, P.blk, T);
   rms_gemma(P.mix, T, S, H, H4, H, P.xn, H4, H, nullptr, p.norm_key.as<float>(), true, c_.eps);       // key_n
