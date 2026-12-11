@@ -1,5 +1,5 @@
 #pragma once
-// TC1 (docs/qwen4_tc_stage1_plan.md): row-invariant tensor-core kernels of the main model, T = 1..8 activation rows as the MMA N columns.
+// TC1 (docs/qwen4_tc_stage1_plan.md): row-invariant tensor-core kernels of the main model, T = 1..16 activation rows as the MMA N columns (TC2: one or two n8 tiles).
 // Device code only; included by tc_rows.cu (the engine; the bench links tc_rows.cu and calls its launchers).
 //
 // Same arithmetic as the prototype (docs/qwen4_tc_rows_proto.md, RN mode), but the weights are read in their CHECKPOINT layout (no repacked
@@ -9,7 +9,7 @@
 // sees the same operands in the same order: the outputs are bitwise the prototype's (checked by tc_rows_bench section eng).
 //
 // Row invariance: a row's result depends only on its own column (instruction property: prototype 2.1, TC1 probe for A rows) and the
-// per-element k order (k steps in order, a fixed split-K summed in warp order) is the same for every T; T = 1..8 run the same instantiation.
+// per-element k order (k steps in order, a fixed split-K summed in warp order) is the same for every T; T = 1..8 run the same one-tile instantiation, T = 9..16 the two-tile one (a column is the same MMA sequence).
 // RN accumulation: every MMA starts from C = 0 and its partial is added with an IEEE add.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -113,6 +113,46 @@ __device__ __forceinline__ Rows4 rows4(const uint8_t* base, size_t RB, int nrows
   return R;
 }
 
+// TC2 direct kernels: weights are independent of the producer kernel, so the first groups of a tile are prefetched into L2 before the PDL wait and a few groups ahead
+// in the main loop (only one group of fragments is held in registers). Pure performance hint.
+#ifndef TC_PF_DEPTH
+#define TC_PF_DEPTH 6
+#endif
+__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
+
+// =============================================================================================================== TC2: fragment repack
+__global__ void tc_repack_kernel(const uint8_t* src, uint8_t* dst, int rows, long tiles, int rb) {
+  const long nks = rb / 32, total = tiles * nks * 32;
+  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < total; i += (long)gridDim.x * blockDim.x) {
+    const int lane = (int)(i & 31), g = lane >> 2, q = lane & 3;
+    const long ks = (i >> 5) % nks, tile = (i >> 5) / nks;
+    const long r0 = tile * 16 + g, r1 = r0 + 8;
+    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+    if (r0 < rows) {
+      v.x = *reinterpret_cast<const uint32_t*>(src + r0 * rb + ks * 32 + 4 * q);
+      v.z = *reinterpret_cast<const uint32_t*>(src + r0 * rb + ks * 32 + 16 + 4 * q);
+    }
+    if (r1 < rows) {
+      v.y = *reinterpret_cast<const uint32_t*>(src + r1 * rb + ks * 32 + 4 * q);
+      v.w = *reinterpret_cast<const uint32_t*>(src + r1 * rb + ks * 32 + 16 + 4 * q);
+    }
+    *reinterpret_cast<uint4*>(dst + i * 16) = v;
+  }
+}
+// byte-wise check from the destination side: byte index -> (tile, k step, lane, slot of the 16 B word, byte of the 4 B part) -> source byte
+__global__ void tc_repack_check_kernel(const uint8_t* src, const uint8_t* dst, int rows, long tiles, int rb, unsigned long long* bad) {
+  const long total = tiles * (rb / 32) * 512;  // bytes
+  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < total; i += (long)gridDim.x * blockDim.x) {
+    const int byte = (int)(i & 3), slot = (int)((i >> 2) & 3), lane = (int)((i >> 4) & 31);
+    const long unit = i >> 9, ks = unit % (rb / 32), tile = unit / (rb / 32);
+    const int g = lane / 4, q = lane % 4;
+    const long row = tile * 16 + g + ((slot & 1) ? 8 : 0);
+    const long col = ks * 32 + ((slot & 2) ? 16 : 0) + 4 * q + byte;
+    const uint8_t want = row < rows ? src[row * rb + col] : 0;
+    if (dst[i] != want) atomicAdd(bad, 1ull);
+  }
+}
+
 // =============================================================================================================== dense segment GEMV
 // The MXFP8 activation codes are made once per row by tc_quant_kernel (p.xc: [T][K] codes then [T][K/32] ue8m0 scales); the b-fragments of
 // both formats are read from global memory (L1 resident: xc for MXFP8, the raw rows x for BF16). smem = the warps' weight rings only.
@@ -122,6 +162,7 @@ __host__ __device__ inline size_t tg_smem() { return (size_t)TG_NW * NST * GS; }
 
 struct TileInfo {
   Rows4 R;
+  const uint4* wa;  // TC2 direct mode: the tile's repacked fragments (this lane's, at the warp's first k step)
   int fmt, sg, n0, nkg;
 };
 
@@ -172,13 +213,15 @@ __device__ __forceinline__ void tg_epi(const TcGemvP& p, int sg, int n, int t, f
 // KS = 1 (K = 2048): warp = one 16-row tile at a time, all K; tiles walked grid-stride per warp (one tile per warp, except the argmax head,
 // which runs a persistent grid). KS = 4 (K = 4096, MXFP8): CTA = one tile at a time, warp = a fixed K quarter, partials summed in warp order.
 // Weights stream through the warp's ring over the flat (tile, k group) sequence, NST - 1 groups ahead (requested before the PDL wait).
-template <int K, int KS, int NST>  // NST: ring depth (numerics do not depend on it)
+// DIR (TC2): the A fragments come from the load-time repack of the weights (tc_repack: [tile][k step][lane] 16 B, the same fragment bytes the ring + ldmatrix
+// path builds): one coalesced 16-byte load per lane and k step, one k group ahead in registers; no shared memory ring. Bitwise the ring path.
+template <int K, int KS, int NST, int NT, bool DIR = false>  // NST: ring depth (numerics do not depend on it); NT: n8 column tiles (1: T <= 8, 2: T <= 16; a column's MMA does not depend on NT)
 __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
   constexpr int NW = TG_NW;
   extern __shared__ __align__(16) uint8_t sm[];
   __shared__ float red[KS > 1 ? KS * 256 : 1];
-  __shared__ float s_bv[8][NW];
-  __shared__ int s_bi[8][NW];
+  __shared__ float s_bv[8 * NT][NW];
+  __shared__ int s_bi[8 * NT][NW];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const int T = p.T;
   const int ntiles = p.tile0[p.nseg];
@@ -201,7 +244,11 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
     const int nks = RB / 32 / KS;
     I.nkg = nks / 4;
     const bool mx = S.fmt == GFMT_MXFP8;
-    I.R = rows4(S.w + (size_t)I.n0 * RB + kw * nks * 32, RB, S.rows - I.n0, mx ? S.sc + (size_t)I.n0 * (K / 32) + kw * nks : nullptr, K / 32, lane);
+    if constexpr (DIR) {
+      I.wa = reinterpret_cast<const uint4*>(S.wr) + ((size_t)(tile - p.tile0[sg]) * (RB / 32) + kw * nks) * 32 + lane;
+    } else {
+      I.R = rows4(S.w + (size_t)I.n0 * RB + kw * nks * 32, RB, S.rows - I.n0, mx ? S.sc + (size_t)I.n0 * (K / 32) + kw * nks : nullptr, K / 32, lane);
+    }
     return I;
   };
   // issue side of the pipeline
@@ -213,14 +260,29 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
 #pragma unroll
   for (int i = 0; i < NST; ++i) sq[i] = 0u;
   const int rs = (lane & 1) * 8 + (lane >> 2);
+  uint4 ac[4], an[4];  // DIR: the group being computed and the next one
+  uint32_t scc = 0u, scn = 0u;
   auto issue_next = [&]() {
     sq[NST - 1] = 0u;
     if (itile < ntiles) {
-      g_issue(ring + (gi % NST) * GS, iinf.R, ikg * 128, 0, 0, lane);
-      if (iinf.fmt == GFMT_MXFP8) {
-        const TcSeg& S = p.seg[iinf.sg];
-        const int nks = K / 32 / KS;
-        if (iinf.n0 + rs < S.rows) sq[NST - 1] = ld32(S.sc + (size_t)(iinf.n0 + rs) * (K / 32) + kw * nks + ikg * 4);
+      if constexpr (DIR) {
+        const uint4* A = iinf.wa + (size_t)ikg * 4 * 32;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) an[j] = __ldg(A + j * 32);
+        if (lane < 16 && !p.am_val && ikg + 1 + TC_PF_DEPTH < iinf.nkg) pf_l2(reinterpret_cast<const char*>(A - lane) + (size_t)(1 + TC_PF_DEPTH) * 2048 + lane * 128);
+        scn = 0u;
+        if (iinf.fmt == GFMT_MXFP8) {
+          const TcSeg& S = p.seg[iinf.sg];
+          const int nks = K / 32 / KS;
+          if (iinf.n0 + rs < S.rows) scn = ld32(S.sc + (size_t)(iinf.n0 + rs) * (K / 32) + kw * nks + ikg * 4);
+        }
+      } else {
+        g_issue(ring + (gi % NST) * GS, iinf.R, ikg * 128, 0, 0, lane);
+        if (iinf.fmt == GFMT_MXFP8) {
+          const TcSeg& S = p.seg[iinf.sg];
+          const int nks = K / 32 / KS;
+          if (iinf.n0 + rs < S.rows) sq[NST - 1] = ld32(S.sc + (size_t)(iinf.n0 + rs) * (K / 32) + kw * nks + ikg * 4);
+        }
       }
       if (++ikg == iinf.nkg) {
         ikg = 0;
@@ -228,14 +290,27 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
         if (itile < ntiles) iinf = tinfo(itile);
       }
     }
-    mma::cp_async_commit();
+    if constexpr (!DIR) mma::cp_async_commit();
     ++gi;
   };
+  if constexpr (DIR) {
+    if (itile < ntiles && lane < 16 && !p.am_val) {  // (not for the lm_head: its 1 GB stream measured slower with the hints) group e of the first tile = 2 KB contiguous (4 k steps x 32 lanes x 16 B): lane l prefetches the 128 B line l
+      const char* b0 = reinterpret_cast<const char*>(iinf.wa - lane);
 #pragma unroll
-  for (int i = 0; i < NST - 1; ++i) {
+      for (int e = 1; e <= TC_PF_DEPTH; ++e)
+        if (e < iinf.nkg) pf_l2(b0 + (size_t)e * 2048 + lane * 128);
+    }
     issue_next();
 #pragma unroll
-    for (int j = 0; j < NST - 1; ++j) sq[j] = sq[j + 1];
+    for (int j = 0; j < 4; ++j) ac[j] = an[j];
+    scc = scn;
+  } else {
+#pragma unroll
+    for (int i = 0; i < NST - 1; ++i) {
+      issue_next();
+#pragma unroll
+      for (int j = 0; j < NST - 1; ++j) sq[j] = sq[j + 1];
+    }
   }
   pdl_wait();
   if (p.active && *p.active == 0) {
@@ -248,56 +323,154 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
   }
   pdl_trigger();
 
-  float bv[2] = {-INFINITY, -INFINITY};
-  int bi[2] = {INT_MAX, INT_MAX};
-  float c[4] = {0.f, 0.f, 0.f, 0.f};
-  const int col = g;
-  const bool cv = col < T;
-  const uint8_t* xb = reinterpret_cast<const uint8_t*>(p.x + (size_t)(cv ? col : 0) * p.xstride) + 4 * q;  // BF16 b rows (raw activation)
+  float bv[2 * NT], c[NT][4];
+  int bi[2 * NT];
+#pragma unroll
+  for (int i = 0; i < 2 * NT; ++i) {
+    bv[i] = -INFINITY;
+    bi[i] = INT_MAX;
+  }
+#pragma unroll
+  for (int n = 0; n < NT; ++n)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c[n][i] = 0.f;
+  bool cv[NT];
+  const uint8_t* xb[NT];  // BF16 b rows (raw activation), column g + 8 n
+#pragma unroll
+  for (int n = 0; n < NT; ++n) {
+    const int col = g + 8 * n;
+    cv[n] = col < T;
+    xb[n] = reinterpret_cast<const uint8_t*>(p.x + (size_t)(cv[n] ? col : 0) * p.xstride) + 4 * q;
+  }
   int tile = t_first, kg = 0, ci = 0;
   TileInfo cur{};
   if (tile < ntiles) cur = tinfo(tile);
+  auto frag = [&](const uint8_t* st, int j, uint32_t af[4]) {
+    if constexpr (DIR) {
+      af[0] = ac[j].x;
+      af[1] = ac[j].y;
+      af[2] = ac[j].z;
+      af[3] = ac[j].w;
+    } else {
+      g_frag(st, j, lane, af);
+    }
+  };
+  // DIR: the activation (B) operands of one k group, loaded one group ahead like the weights (they depend on the producer, so only after the PDL wait)
+  uint32_t bcur[NT][4][2], bnxt[NT][4][2], sbc[NT], sbn[NT];
+  auto ldB = [&](int fmt, int kgl, uint32_t (&b)[NT][4][2], uint32_t (&sb)[NT]) {
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+      const int col = g + 8 * n;
+      if (fmt == GFMT_MXFP8) {
+        const int ks0 = kw * (K / 32 / KS) + kgl * 4;
+        const uint8_t* bq = p.xc + (size_t)(cv[n] ? col : 0) * K + ks0 * 32 + 4 * q;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          b[n][j][0] = cv[n] ? ld32(bq + j * 32) : 0u;
+          b[n][j][1] = cv[n] ? ld32(bq + j * 32 + 16) : 0u;
+        }
+        sb[n] = cv[n] ? ld32(p.xc + (size_t)T * K + (size_t)col * (K / 32) + ks0) : 0u;  // the 4 scale bytes of the group (ks0 is a multiple of 4)
+      } else {
+        const uint8_t* br = xb[n] + (kw * (2 * K / 32 / KS) + kgl * 4) * 32;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          b[n][j][0] = cv[n] ? ld32(br + j * 32) : 0u;
+          b[n][j][1] = cv[n] ? ld32(br + j * 32 + 16) : 0u;
+        }
+        sb[n] = 0u;
+      }
+    }
+  };
+  constexpr bool BPF = false;  // one-group-ahead B loads for the direct kernels: faster per kernel for K = 4096 (out_proj 47 -> 40 us) but 0.15 ms slower per decode step in the graph (and the lm_head / in_proj lose), so off
+  if constexpr (BPF) {
+    if (tile < ntiles) ldB(cur.fmt, 0, bcur, sbc);
+  }
   while (tile < ntiles) {
-    mma::cp_async_wait<NST - 2>();
-    __syncwarp();
-    issue_next();
-    const uint8_t* st = ring + (ci % NST) * GS;
+    if constexpr (!DIR) {
+      mma::cp_async_wait<NST - 2>();
+      __syncwarp();
+    }
+    if constexpr (BPF) {
+      const bool nv = itile < ntiles;
+      const int nfmt = iinf.fmt, nkg = ikg;
+      issue_next();
+      if (nv) ldB(nfmt, nkg, bnxt, sbn);
+    } else {
+      issue_next();
+    }
+    const uint8_t* st = DIR ? nullptr : ring + (ci % NST) * GS;
     if (cur.fmt == GFMT_MXFP8) {
       const int ks0 = kw * (K / 32 / KS) + kg * 4;
-      const uint8_t* bq = p.xc + (size_t)(cv ? col : 0) * K + ks0 * 32 + 4 * q;
-      const uint8_t* bs = p.xc + (size_t)T * K + (cv ? col : 0) * (K / 32) + ks0;
-      const uint32_t sa = sq[0];
+      const uint32_t sa = DIR ? scc : sq[0];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         uint32_t af[4];
-        g_frag(st, j, lane, af);
-        const uint32_t bb[2] = {cv ? ld32(bq + j * 32) : 0u, cv ? ld32(bq + j * 32 + 16) : 0u};
-        mmx(c, af, bb, (sa >> (8 * j)) & 0xffu, cv ? (uint32_t)__ldg(bs + j) : 0u);
+        frag(st, j, af);
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          if constexpr (BPF) {
+            mmx(c[n], af, bcur[n][j], (sa >> (8 * j)) & 0xffu, (sbc[n] >> (8 * j)) & 0xffu);
+          } else {
+            const int col = g + 8 * n;
+            const uint8_t* bq = p.xc + (size_t)(cv[n] ? col : 0) * K + ks0 * 32 + 4 * q;
+            const uint8_t* bs = p.xc + (size_t)T * K + (cv[n] ? col : 0) * (K / 32) + ks0;
+            const uint32_t bb[2] = {cv[n] ? ld32(bq + j * 32) : 0u, cv[n] ? ld32(bq + j * 32 + 16) : 0u};
+            mmx(c[n], af, bb, (sa >> (8 * j)) & 0xffu, cv[n] ? (uint32_t)__ldg(bs + j) : 0u);
+          }
+        }
       }
     } else {
-      const uint8_t* br = xb + (kw * (2 * K / 32 / KS) + kg * 4) * 32;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         uint32_t af[4];
-        g_frag(st, j, lane, af);
-        const uint32_t bb[2] = {cv ? ld32(br + j * 32) : 0u, cv ? ld32(br + j * 32 + 16) : 0u};
-        mbf(c, af, bb);
+        frag(st, j, af);
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          if constexpr (BPF) {
+            mbf(c[n], af, bcur[n][j]);
+          } else {
+            const uint8_t* br = xb[n] + (kw * (2 * K / 32 / KS) + kg * 4) * 32;
+            const uint32_t bb[2] = {cv[n] ? ld32(br + j * 32) : 0u, cv[n] ? ld32(br + j * 32 + 16) : 0u};
+            mbf(c[n], af, bb);
+          }
+        }
       }
     }
     ++ci;
+    if constexpr (DIR) {
 #pragma unroll
-    for (int j = 0; j < NST - 1; ++j) sq[j] = sq[j + 1];
+      for (int j = 0; j < 4; ++j) ac[j] = an[j];
+      scc = scn;
+      if constexpr (BPF) {
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          sbc[n] = sbn[n];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            bcur[n][j][0] = bnxt[n][j][0];
+            bcur[n][j][1] = bnxt[n][j][1];
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < NST - 1; ++j) sq[j] = sq[j + 1];
+    }
     if (++kg < cur.nkg) continue;
     // tile end
     if (KS == 1) {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int n = cur.n0 + g + (i >> 1) * 8, t = 2 * q + (i & 1);
-        if (t < T && n < p.seg[cur.sg].rows) tg_epi(p, cur.sg, n, t, c[i], bv[i & 1], bi[i & 1]);
-      }
+      for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int n = cur.n0 + g + (i >> 1) * 8, t = 8 * nt + 2 * q + (i & 1);
+          if (t < T && n < p.seg[cur.sg].rows) tg_epi(p, cur.sg, n, t, c[nt][i], bv[2 * nt + (i & 1)], bi[2 * nt + (i & 1)]);
+        }
     } else {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) red[warp * 256 + (g + (i >> 1) * 8) * 16 + 2 * q + (i & 1)] = c[i];
+      for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) red[warp * 256 + (g + (i >> 1) * 8) * 16 + 8 * nt + 2 * q + (i & 1)] = c[nt][i];
       __syncthreads();
       for (int idx = tid; idx < 16 * T; idx += NW * 32) {
         const int rl = idx / T, t = idx % T;
@@ -313,7 +486,9 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
       __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) c[i] = 0.f;
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) c[nt][i] = 0.f;
     kg = 0;
     tile += t_step;
     if (tile < ntiles) cur = tinfo(tile);
@@ -321,7 +496,7 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
   mma::cp_async_wait<0>();
   if (p.am_val) {  // KS = 1 only: per column t, the best (value, index) of the CTA
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
+    for (int h = 0; h < 2 * NT; ++h) {
 #pragma unroll
       for (int o = 4; o < 32; o <<= 1) {
         const float ov = __shfl_xor_sync(0xffffffffu, bv[h], o);
@@ -332,8 +507,8 @@ __global__ void __launch_bounds__(TG_NW * 32) tc_gemv_kernel(const TcGemvP p) {
         }
       }
       if (g == 0) {
-        s_bv[2 * q + h][warp] = bv[h];
-        s_bi[2 * q + h][warp] = bi[h];
+        s_bv[8 * (h >> 1) + 2 * q + (h & 1)][warp] = bv[h];
+        s_bi[8 * (h >> 1) + 2 * q + (h & 1)][warp] = bi[h];
       }
     }
     __syncthreads();
@@ -406,7 +581,7 @@ constexpr int XN_S = 4112;  // smem xn row (2048 bf16 + 16 B)
 __host__ __device__ inline size_t thd_smem(int T, int nst) { return (size_t)T * XN_S + 8 * 256 * 4 + 8 * nst * GS; }
 // HC down: CTA = (2 tiles of 16 rows, stream s); 8 warps = 2 tiles x 4 fixed K quarters. Production RMS-norm prologue (block_sum<256>).
 // Rows 0..255 = down, 256..259 = inject (absent for the final mixer), 260..271 zero.
-template <int HD_NST>
+template <int HD_NST, bool DIR = false>  // DIR (TC2): A fragments from the load-time repack (a.down_r / a.inj_r), one k group ahead in registers, no ring
 __global__ void __launch_bounds__(256) tc_hc_down_kernel(const TcHcP a) {
   extern __shared__ __align__(16) uint8_t sm[];
   __shared__ float red32[32];
@@ -433,7 +608,23 @@ __global__ void __launch_bounds__(256) tc_hc_down_kernel(const TcHcP a) {
     mma::cp_async_commit();
     ++gi;
   };
-  for (int i = 0; i < HD_NST - 1; ++i) issue(i);
+  // DIR: tile -> its repacked fragments (tiles 0..15 = down, tile 16 = inject), this warp's K quarter of stream s (16384 B rows = 512 k steps)
+  const uint4* wr = nullptr;
+  uint4 ac[4], an[4];
+  if constexpr (DIR) {
+    const uint8_t* base = tile < 16 ? a.down_r + (size_t)tile * 512 * 512 : (tile == 16 && a.inj_r ? a.inj_r : nullptr);
+    if (base) wr = reinterpret_cast<const uint4*>(base) + (size_t)(s * 128 + kq * 32) * 32 + lane;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) ac[j] = wr ? __ldg(wr + j * 32) : make_uint4(0u, 0u, 0u, 0u);
+    if (wr) {  // the other 7 groups (2 KB each) into L2 before the producer's results are needed
+      const char* b0 = reinterpret_cast<const char*>(wr - lane);
+#pragma unroll
+      for (int e = 1; e < 8; ++e)
+        if (lane < 16) pf_l2(b0 + (size_t)e * 2048 + lane * 128);
+    }
+  } else {
+    for (int i = 0; i < HD_NST - 1; ++i) issue(i);
+  }
   float nwv[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) nwv[i] = a.norm_w[s * H + tid + 256 * i];
@@ -465,17 +656,33 @@ __global__ void __launch_bounds__(256) tc_hc_down_kernel(const TcHcP a) {
   const bool cv = col < a.T;
   const uint8_t* xb = sm + col * XN_S + kq * 1024 + 4 * q;
   for (int kg = 0; kg < 8; ++kg) {
-    mma::cp_async_wait<HD_NST - 2>();
-    __syncwarp();
-    issue(kg + HD_NST - 1);
-    const uint8_t* st = ring + (kg % HD_NST) * GS;
+    if constexpr (DIR) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) an[j] = (wr && kg + 1 < 8) ? __ldg(wr + ((kg + 1) * 4 + j) * 32) : make_uint4(0u, 0u, 0u, 0u);
+    } else {
+      mma::cp_async_wait<HD_NST - 2>();
+      __syncwarp();
+      issue(kg + HD_NST - 1);
+    }
+    const uint8_t* st = DIR ? nullptr : ring + (kg % HD_NST) * GS;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int off = (kg * 4 + j) * 32;
       uint32_t af[4];
-      g_frag(st, j, lane, af);
+      if constexpr (DIR) {
+        af[0] = ac[j].x;
+        af[1] = ac[j].y;
+        af[2] = ac[j].z;
+        af[3] = ac[j].w;
+      } else {
+        g_frag(st, j, lane, af);
+      }
       const uint32_t bb[2] = {cv ? ls32(xb + off) : 0u, cv ? ls32(xb + off + 16) : 0u};
       mbf(c, af, bb);
+    }
+    if constexpr (DIR) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) ac[j] = an[j];
     }
   }
   mma::cp_async_wait<0>();
@@ -495,6 +702,7 @@ __global__ void __launch_bounds__(256) tc_hc_down_kernel(const TcHcP a) {
 // HC up + mix: CTA = 16 h, warps 0..3 = stream group (one m16 tile of up [8192][256], 16 k16 steps = 4 groups, all requested before the PDL
 // wait); production low-rank prologue and sigmoid / norm / 4-stream mix epilogue.
 constexpr size_t THU_SMEM = 4 * 4 * GS;
+template <bool DIR = false>  // DIR (TC2): the 16 k steps of the tile's fragments from the load-time repack (a.up_r: [8192 / 16 tiles][16 steps][lane] 16 B), loaded before the PDL wait
 __global__ void __launch_bounds__(256) tc_hc_up_kernel(const TcHcP a) {
   extern __shared__ __align__(16) uint8_t sm[];
   __shared__ __align__(16) bf16 lr[8 * 264];
@@ -503,11 +711,18 @@ __global__ void __launch_bounds__(256) tc_hc_up_kernel(const TcHcP a) {
   const int h0 = blockIdx.x * 16, grp = warp & 3, T = a.T;
   const bool mw = warp < 4;
   uint8_t* ring = sm + grp * 4 * GS;
+  uint4 au[DIR ? 16 : 1];
   if (mw) {
-    const Rows4 R = rows4(reinterpret_cast<const uint8_t*>(a.up + (size_t)(grp * H + h0) * LOWRANK), LOWRANK * 2, 16, nullptr, 0, lane);
+    if constexpr (DIR) {
+      const uint4* wr = reinterpret_cast<const uint4*>(a.up_r) + (size_t)((grp * H + h0) / 16) * 16 * 32 + lane;
 #pragma unroll
-    for (int kg = 0; kg < 4; ++kg) g_issue(ring + kg * GS, R, kg * 128, 0, 0, lane);
-    mma::cp_async_commit();
+      for (int ks = 0; ks < 16; ++ks) au[ks] = __ldg(wr + ks * 32);
+    } else {
+      const Rows4 R = rows4(reinterpret_cast<const uint8_t*>(a.up + (size_t)(grp * H + h0) * LOWRANK), LOWRANK * 2, 16, nullptr, 0, lane);
+#pragma unroll
+      for (int kg = 0; kg < 4; ++kg) g_issue(ring + kg * GS, R, kg * 128, 0, 0, lane);
+      mma::cp_async_commit();
+    }
   }
   pdl_wait();
   for (int idx = tid; idx < T * 256; idx += 256) {
@@ -539,7 +754,14 @@ __global__ void __launch_bounds__(256) tc_hc_up_kernel(const TcHcP a) {
 #pragma unroll
     for (int ks = 0; ks < 16; ++ks) {
       uint32_t af[4];
-      g_frag(ring + (ks >> 2) * GS, ks & 3, lane, af);
+      if constexpr (DIR) {
+        af[0] = au[ks].x;
+        af[1] = au[ks].y;
+        af[2] = au[ks].z;
+        af[3] = au[ks].w;
+      } else {
+        g_frag(ring + (ks >> 2) * GS, ks & 3, lane, af);
+      }
       const uint32_t bb[2] = {cv ? ls32(xp + ks * 32) : 0u, cv ? ls32(xp + ks * 32 + 16) : 0u};
       mbf(c, af, bb);
     }
@@ -571,21 +793,22 @@ __global__ void __launch_bounds__(256) tc_hc_up_kernel(const TcHcP a) {
 __device__ __forceinline__ int un_n(const TcMoeP& a) { return a.t1 ? TOPK : *a.n_u; }
 __device__ __forceinline__ int un_e(const TcMoeP& a, int u) { return a.t1 ? a.ids[u] : a.u_exp[u]; }
 __device__ __forceinline__ uint32_t un_mask(const TcMoeP& a, int u) { return a.t1 ? 1u : a.u_mask[u]; }
-__device__ __forceinline__ int un_slot(const TcMoeP& a, int u, int t) { return a.t1 ? u : (int)a.u_slot[u * 8 + t]; }
+// u_slot row stride: 8 for T <= 8 (rmoe_topk's layout there), 16 above
+__device__ __forceinline__ int un_slot(const TcMoeP& a, int u, int t) { return a.t1 ? u : (int)a.u_slot[u * (a.T > 8 ? 16 : 8) + t]; }
 
 constexpr int GU_CS = 1040, GU_SS = 132;  // smem activation code row (1024 + 16 B), scale row
 // GU_NST stages per ring (4 warps x (gate, up) rings; the epilogue staging reuses them)
 __host__ __device__ constexpr size_t gu_ring(int nst) { return (size_t)4 * 2 * nst * GS; }
-__host__ __device__ inline size_t tgu_smem(int nst) { return gu_ring(nst) + (size_t)8 * (GU_CS + GU_SS); }
+__host__ __device__ inline size_t tgu_smem(int nst, int nt = 1) { return gu_ring(nst) + (size_t)nt * 8 * (GU_CS + GU_SS); }
 // Gate / up. Routed CTA = (union entry u, 64 intermediate rows): warp = gate tile + up tile of 16 rows, 32 k64 steps in order, columns = the
 // rows that chose the expert; activations quantised in the CTA with the expert's gate input scale (nvfp4_quant_group_codes); epilogue
 // g = bf16(acc * alpha1), u likewise, h = bf16(silu(g) * u) -> hq; h requantised with the down input scale -> hc / hs (= build_hs).
 // Shared CTA = 16 intermediate rows (gate tile, up tile), warps = 4 fixed K quarters (bf16 m16n8k16), partials summed in warp order.
-template <int GU_NST>
+template <int GU_NST, int NT>  // NT n8 column tiles (1: T <= 8, 2: T <= 16)
 __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
   constexpr size_t GU_RING = gu_ring(GU_NST);
   extern __shared__ __align__(16) uint8_t sm[];
-  __shared__ int s_colt[8], s_slot[8], s_n;
+  __shared__ int s_colt[8 * NT], s_slot[8 * NT], s_n;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q = lane & 3;
   const int nrouted = a.maxu * 8;
   uint8_t* rg = sm + warp * 2 * GU_NST * GS;  // gate ring
@@ -600,6 +823,34 @@ __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
     const int i0 = p * 64 + warp * 16;
     const Rows4 RG = rows4(a.w13 + ((size_t)e * 1024 + i0) * 1024, 1024, 16, a.s13 + ((size_t)e * 1024 + i0) * 128, 128, lane);
     const Rows4 RU = rows4(a.w13 + ((size_t)e * 1024 + 512 + i0) * 1024, 1024, 16, a.s13 + ((size_t)e * 1024 + 512 + i0) * 128, 128, lane);
+    // TC2 direct mode (a.w13r: the load-time repack of the experts): fragments and block scales straight from global memory, one k group ahead in registers
+    const bool dir = a.w13r != nullptr;
+    const int rsc = (lane & 1) * 8 + (lane >> 2);
+    const uint4 *Wg = nullptr, *Wu = nullptr;
+    const uint8_t *Sg = nullptr, *Su = nullptr;
+    uint4 gc[4], uc[4], gsc = make_uint4(0u, 0u, 0u, 0u), usc = make_uint4(0u, 0u, 0u, 0u);
+    if (dir) {
+      Wg = reinterpret_cast<const uint4*>(a.w13r) + (size_t)(e * 64 + i0 / 16) * 1024 + lane;  // a 16-row tile = 32 k steps x 32 lanes of 16 B
+      Wu = reinterpret_cast<const uint4*>(a.w13r) + (size_t)(e * 64 + (512 + i0) / 16) * 1024 + lane;
+      Sg = a.s13 + ((size_t)e * 1024 + i0 + rsc) * 128;
+      Su = a.s13 + ((size_t)e * 1024 + 512 + i0 + rsc) * 128;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        gc[j] = __ldg(Wg + j * 32);
+        uc[j] = __ldg(Wu + j * 32);
+      }
+      gsc = *reinterpret_cast<const uint4*>(Sg);
+      usc = *reinterpret_cast<const uint4*>(Su);
+      if (!a.t1 || true) {  // the remaining 7 groups (2 KB each, gate and up) into L2 while the prologue runs
+        const char* bg = reinterpret_cast<const char*>(Wg - lane);
+        const char* bu = reinterpret_cast<const char*>(Wu - lane);
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+          const int line = lane + 32 * k;  // 0..191: groups 1..7 minus one, 16 lines of 128 B per group
+          pf_l2((line < 96 ? bg : bu) + (size_t)2048 + (size_t)(line % 96) * 128);
+        }
+      }
+    }
     auto issue = [&](int kg) {
       if (kg < 8) {
         g_issue(rg + (gi % GU_NST) * GS, RG, kg * 128, kg * 16, 16, lane);
@@ -608,7 +859,8 @@ __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
       mma::cp_async_commit();
       ++gi;
     };
-    for (int i = 0; i < GU_NST - 1; ++i) issue(i);
+    if (!dir)
+      for (int i = 0; i < GU_NST - 1; ++i) issue(i);
     if (tid == 0) {
       int n = 0;
       for (int t = 0; t < a.T; ++t)
@@ -623,8 +875,8 @@ __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
     const int ncol = s_n;
     const float gs1 = a.qs[e * 4], alpha1 = a.qs[e * 4 + 1], gs2 = a.qs[e * 4 + 2];
     uint8_t* scod = sm + GU_RING;
-    uint8_t* ssc = scod + 8 * GU_CS;
-    for (int idx = tid; idx < 8 * 128; idx += 128) {
+    uint8_t* ssc = scod + 8 * NT * GU_CS;
+    for (int idx = tid; idx < 8 * NT * 128; idx += 128) {
       const int cc = idx >> 7, grp = idx & 127;
       uint32_t pk[2] = {0u, 0u};
       uint8_t sb = 0;
@@ -645,38 +897,77 @@ __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
     }
     __syncthreads();
     pdl_trigger();
-    float cg[4] = {0.f, 0.f, 0.f, 0.f}, cu[4] = {0.f, 0.f, 0.f, 0.f};
+    float cg[NT][4], cu[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cg[n][i] = cu[n][i] = 0.f;
     const uint8_t* bc = scod + g * GU_CS + q * 4;
     const uint8_t* bs = ssc + g * GU_SS;
     for (int kg = 0; kg < 8; ++kg) {
-      mma::cp_async_wait<GU_NST - 2>();
-      __syncwarp();
-      issue(kg + GU_NST - 1);
-      const uint8_t* sg = rg + (kg % GU_NST) * GS;
-      const uint8_t* su = ru + (kg % GU_NST) * GS;
-      const uint4 sgw4 = *reinterpret_cast<const uint4*>(g_sc(sg, lane)), suw4 = *reinterpret_cast<const uint4*>(g_sc(su, lane));
+      const uint8_t *sg = nullptr, *su = nullptr;
+      uint4 gn[4], un[4], gscn = gsc, uscn = usc;
+      if (dir) {
+        if (kg + 1 < 8) {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            gn[j] = __ldg(Wg + ((kg + 1) * 4 + j) * 32);
+            un[j] = __ldg(Wu + ((kg + 1) * 4 + j) * 32);
+          }
+          gscn = *reinterpret_cast<const uint4*>(Sg + (kg + 1) * 16);
+          uscn = *reinterpret_cast<const uint4*>(Su + (kg + 1) * 16);
+        }
+      } else {
+        mma::cp_async_wait<GU_NST - 2>();
+        __syncwarp();
+        issue(kg + GU_NST - 1);
+        sg = rg + (kg % GU_NST) * GS;
+        su = ru + (kg % GU_NST) * GS;
+      }
+      const uint4 sgw4 = dir ? gsc : *reinterpret_cast<const uint4*>(g_sc(sg, lane)), suw4 = dir ? usc : *reinterpret_cast<const uint4*>(g_sc(su, lane));
       const uint32_t sgw[4] = {sgw4.x, sgw4.y, sgw4.z, sgw4.w}, suw[4] = {suw4.x, suw4.y, suw4.z, suw4.w};
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int ks = kg * 4 + j;
-        const uint32_t bb[2] = {ls32(bc + ks * 32), ls32(bc + ks * 32 + 16)};
-        const uint32_t sfb = ls32(bs + ks * 4);
         uint32_t ga[4], ua[4];
-        g_frag(sg, j, lane, ga);
-        g_frag(su, j, lane, ua);
-        mnv(cg, ga, bb, sgw[j], sfb);
-        mnv(cu, ua, bb, suw[j], sfb);
+        if (dir) {
+          ga[0] = gc[j].x, ga[1] = gc[j].y, ga[2] = gc[j].z, ga[3] = gc[j].w;
+          ua[0] = uc[j].x, ua[1] = uc[j].y, ua[2] = uc[j].z, ua[3] = uc[j].w;
+        } else {
+          g_frag(sg, j, lane, ga);
+          g_frag(su, j, lane, ua);
+        }
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          if (n == 0 || ncol > 8) {  // warp-uniform: the second column tile only when more than 8 rows chose the expert
+            const uint32_t bb[2] = {ls32(bc + n * 8 * GU_CS + ks * 32), ls32(bc + n * 8 * GU_CS + ks * 32 + 16)};
+            const uint32_t sfb = ls32(bs + n * 8 * GU_SS + ks * 4);
+            mnv(cg[n], ga, bb, sgw[j], sfb);
+            mnv(cu[n], ua, bb, suw[j], sfb);
+          }
+        }
+      }
+      if (dir) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          gc[j] = gn[j];
+          uc[j] = un[j];
+        }
+        gsc = gscn;
+        usc = uscn;
       }
     }
     mma::cp_async_wait<0>();
     __syncwarp();
     float* stage = reinterpret_cast<float*>(rg);  // this warp's ring is idle now
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int rl = g + (i >> 1) * 8, cc = 2 * q + (i & 1);
-      const float gv = bf16r(__fmul_rn(cg[i], alpha1)), uv = bf16r(__fmul_rn(cu[i], alpha1));
-      stage[rl * 16 + cc] = bf16r(__fmul_rn(siluf_(gv), uv));
-    }
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int rl = g + (i >> 1) * 8, cc = 8 * n + 2 * q + (i & 1);
+        const float gv = bf16r(__fmul_rn(cg[n][i], alpha1)), uv = bf16r(__fmul_rn(cu[n][i], alpha1));
+        stage[rl * 16 + cc] = bf16r(__fmul_rn(siluf_(gv), uv));
+      }
     __syncwarp();
     if (lane < ncol) {
       const int t = s_colt[lane], sl = s_slot[lane];
@@ -712,9 +1003,16 @@ __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
     const int T = a.T;
     pdl_wait();
     pdl_trigger();
-    const bool cv = g < T;
-    const uint8_t* xp = reinterpret_cast<const uint8_t*>(a.bi + (size_t)(cv ? g : 0) * H) + warp * 1024 + 4 * q;
-    float cg[4] = {0.f, 0.f, 0.f, 0.f}, cu[4] = {0.f, 0.f, 0.f, 0.f};
+    bool cv[NT];
+    const uint8_t* xp[NT];
+    float cg[NT][4], cu[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+      cv[n] = g + 8 * n < T;
+      xp[n] = reinterpret_cast<const uint8_t*>(a.bi + (size_t)(cv[n] ? g + 8 * n : 0) * H) + warp * 1024 + 4 * q;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) cg[n][i] = cu[n][i] = 0.f;
+    }
     for (int kg = 0; kg < 8; ++kg) {
       mma::cp_async_wait<GU_NST - 2>();
       __syncwarp();
@@ -724,23 +1022,28 @@ __global__ void __launch_bounds__(128) tc_moe_gu_kernel(const TcMoeP a) {
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const int off = (kg * 4 + j) * 32;
-        const uint32_t bb[2] = {cv ? ld32(xp + off) : 0u, cv ? ld32(xp + off + 16) : 0u};
         uint32_t ga[4], ua[4];
         g_frag(sg, j, lane, ga);
         g_frag(su, j, lane, ua);
-        mbf(cg, ga, bb);
-        mbf(cu, ua, bb);
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          const uint32_t bb[2] = {cv[n] ? ld32(xp[n] + off) : 0u, cv[n] ? ld32(xp[n] + off + 16) : 0u};
+          mbf(cg[n], ga, bb);
+          mbf(cu[n], ua, bb);
+        }
       }
     }
     mma::cp_async_wait<0>();
     __syncthreads();
     float* red = reinterpret_cast<float*>(sm);  // [4 warps][2][16 rows][16 cols] (the rings are idle)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int rl = g + (i >> 1) * 8, cc = 2 * q + (i & 1);
-      red[((warp * 2 + 0) * 16 + rl) * 16 + cc] = cg[i];
-      red[((warp * 2 + 1) * 16 + rl) * 16 + cc] = cu[i];
-    }
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int rl = g + (i >> 1) * 8, cc = 8 * n + 2 * q + (i & 1);
+        red[((warp * 2 + 0) * 16 + rl) * 16 + cc] = cg[n][i];
+        red[((warp * 2 + 1) * 16 + rl) * 16 + cc] = cu[n][i];
+      }
     __syncthreads();
     for (int idx = tid; idx < 16 * T; idx += 128) {
       const int rl = idx & 15, t = idx >> 4;
@@ -761,7 +1064,7 @@ __host__ __device__ inline size_t tdn_smem(int T, int nst) { return (size_t)T * 
 // streaming through the warp's ring (routed item: 2 groups = 8 k64 steps; shared: 8 groups = 32 k16 steps). Routed: B = the requantised h
 // codes of (row, slot); y = bf16(acc * alpha2); then per row the ascending-slot weighted sum, shared expert, shared gate and the
 // hyperconnection combine (production epilogue).
-template <int DN_NST>
+template <int DN_NST, int NT>
 __global__ void __launch_bounds__(128) tc_moe_dn_kernel(const TcMoeP a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q = lane & 3;
@@ -779,8 +1082,14 @@ __global__ void __launch_bounds__(128) tc_moe_dn_kernel(const TcMoeP a) {
     return rows4(reinterpret_cast<const uint8_t*>(a.shd + (size_t)r0 * INTER), INTER * 2, 16, nullptr, 0, lane);
   };
   auto nkg_of = [&](int it) { return it < nu ? 2 : 8; };
+  // TC2 direct mode (a.w2r: the repack of the experts' down matrices): the routed items read their fragments and scales straight from global memory, so the
+  // ring only carries the shared expert's groups
+  const bool dir = a.w2r != nullptr;
+  const int rsc = (lane & 1) * 8 + (lane >> 2);
   // issue side over the flat (item, k group) sequence of this warp
   int iit = warp, ikg = 0, gi = 0;
+  if (dir)
+    while (iit < nu) iit += 4;
   Rows4 IR = rows_of(iit);
   auto issue_next = [&]() {
     if (iit <= nu) {
@@ -788,6 +1097,8 @@ __global__ void __launch_bounds__(128) tc_moe_dn_kernel(const TcMoeP a) {
       if (++ikg == nkg_of(iit)) {
         ikg = 0;
         iit += 4;
+        if (dir)
+          while (iit < nu) iit += 4;
         if (iit <= nu) IR = rows_of(iit);
       }
     }
@@ -795,48 +1106,99 @@ __global__ void __launch_bounds__(128) tc_moe_dn_kernel(const TcMoeP a) {
     ++gi;
   };
   for (int i = 0; i < DN_NST - 1; ++i) issue_next();
+  // direct mode: the fragments and scales of an item (tile of its expert's down matrix: 2 k groups) are loaded one item ahead; the first item's before the
+  // PDL wait (the union tables were complete before the gate / up kernel triggered)
+  uint4 dcA[2][4], dscA[2], dcN[2][4], dscN[2];
+  auto ld_item = [&](int it_, uint4 (&dcx)[2][4], uint4 (&dsx)[2]) {
+    if (it_ < nu) {
+      const int e_ = un_e(a, it_);
+      const uint4* W = reinterpret_cast<const uint4*>(a.w2r) + (size_t)(e_ * 128 + r0 / 16) * 256 + lane;  // tile: 8 k steps x 32 lanes
+      const uint8_t* S = a.s2 + ((size_t)e_ * H + r0 + rsc) * 32;
+#pragma unroll
+      for (int kg = 0; kg < 2; ++kg) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dcx[kg][j] = __ldg(W + (kg * 4 + j) * 32);
+        dsx[kg] = *reinterpret_cast<const uint4*>(S + kg * 16);
+      }
+    }
+  };
+  if (dir) ld_item(warp, dcA, dscA);
   pdl_wait();
   int ci = 0;
   for (int it = warp; it <= nu; it += 4) {
-    float c[4] = {0.f, 0.f, 0.f, 0.f};
+    if (dir) ld_item(it + 4, dcN, dscN);
+    float c[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) c[n][i] = 0.f;
     if (it < nu) {
       const int e = un_e(a, it);
       const uint32_t mask = un_mask(a, it);
       const int cnt = __popc(mask);
-      const int t = g < cnt ? nth_bit(mask, g) : -1;
-      const int brow = t >= 0 ? t * 8 + un_slot(a, it, t) : 0;
-      const uint8_t* xp = a.hc + (size_t)brow * 256 + 4 * q;
-      const uint8_t* xs = a.hs + (size_t)brow * 32;
+      int tcol[NT];
+      const uint8_t* xp[NT];
+      const uint8_t* xs[NT];
+#pragma unroll
+      for (int n = 0; n < NT; ++n) {
+        tcol[n] = g + 8 * n < cnt ? nth_bit(mask, g + 8 * n) : -1;
+        const int brow = tcol[n] >= 0 ? tcol[n] * 8 + un_slot(a, it, tcol[n]) : 0;
+        xp[n] = a.hc + (size_t)brow * 256 + 4 * q;
+        xs[n] = a.hs + (size_t)brow * 32;
+      }
+      uint4(&dc)[2][4] = dcA;
+      uint4(&dsc)[2] = dscA;
+#pragma unroll
       for (int kg = 0; kg < 2; ++kg) {
-        mma::cp_async_wait<DN_NST - 2>();
-        __syncwarp();
-        issue_next();
-        const uint8_t* st = ring + (ci % DN_NST) * GS;
-        ++ci;
-        const uint4 sw4 = *reinterpret_cast<const uint4*>(g_sc(st, lane));
+        const uint8_t* st = nullptr;
+        if (!dir) {
+          mma::cp_async_wait<DN_NST - 2>();
+          __syncwarp();
+          issue_next();
+          st = ring + (ci % DN_NST) * GS;
+          ++ci;
+        }
+        const uint4 sw4 = dir ? dsc[kg] : *reinterpret_cast<const uint4*>(g_sc(st, lane));
         const uint32_t sw[4] = {sw4.x, sw4.y, sw4.z, sw4.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int ks = kg * 4 + j;
-          const uint32_t bb[2] = {t >= 0 ? ld32(xp + ks * 32) : 0u, t >= 0 ? ld32(xp + ks * 32 + 16) : 0u};
-          const uint32_t sfb = t >= 0 ? ld32(xs + ks * 4) : 0u;
           uint32_t af[4];
-          g_frag(st, j, lane, af);
-          mnv(c, af, bb, sw[j], sfb);
+          if (dir) {
+            af[0] = dc[kg][j].x, af[1] = dc[kg][j].y, af[2] = dc[kg][j].z, af[3] = dc[kg][j].w;
+          } else {
+            g_frag(st, j, lane, af);
+          }
+#pragma unroll
+          for (int n = 0; n < NT; ++n) {
+            if (n == 0 || cnt > 8) {  // warp-uniform
+              const bool v = tcol[n] >= 0;
+              const uint32_t bb[2] = {v ? ld32(xp[n] + ks * 32) : 0u, v ? ld32(xp[n] + ks * 32 + 16) : 0u};
+              const uint32_t sfb = v ? ld32(xs[n] + ks * 4) : 0u;
+              mnv(c[n], af, bb, sw[j], sfb);
+            }
+          }
         }
       }
       const float al2 = a.qs[e * 4 + 3];
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int rl = g + (i >> 1) * 8, cc = 2 * q + (i & 1);
-        if (cc < cnt) {
-          const int tt = nth_bit(mask, cc);
-          yw[(tt * 8 + un_slot(a, it, tt)) * 16 + rl] = bf16r(__fmul_rn(c[i], al2));
+      for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int rl = g + (i >> 1) * 8, cc = 8 * n + 2 * q + (i & 1);
+          if (cc < cnt) {
+            const int tt = nth_bit(mask, cc);
+            yw[(tt * 8 + un_slot(a, it, tt)) * 16 + rl] = bf16r(__fmul_rn(c[n][i], al2));
+          }
         }
-      }
     } else {  // shared expert down: bf16 [2048][512], 32 k16 steps, columns = all rows
-      const bool cv = g < T;
-      const uint8_t* xp = reinterpret_cast<const uint8_t*>(a.hq + ((size_t)(cv ? g : 0) * NSL + TOPK) * INTER) + 4 * q;
+      bool cv[NT];
+      const uint8_t* xp[NT];
+#pragma unroll
+      for (int n = 0; n < NT; ++n) {
+        cv[n] = g + 8 * n < T;
+        xp[n] = reinterpret_cast<const uint8_t*>(a.hq + ((size_t)(cv[n] ? g + 8 * n : 0) * NSL + TOPK) * INTER) + 4 * q;
+      }
       for (int kg = 0; kg < 8; ++kg) {
         mma::cp_async_wait<DN_NST - 2>();
         __syncwarp();
@@ -846,16 +1208,29 @@ __global__ void __launch_bounds__(128) tc_moe_dn_kernel(const TcMoeP a) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const int off = (kg * 4 + j) * 32;
-          const uint32_t bb[2] = {cv ? ld32(xp + off) : 0u, cv ? ld32(xp + off + 16) : 0u};
           uint32_t af[4];
           g_frag(st, j, lane, af);
-          mbf(c, af, bb);
+#pragma unroll
+          for (int n = 0; n < NT; ++n) {
+            const uint32_t bb[2] = {cv[n] ? ld32(xp[n] + off) : 0u, cv[n] ? ld32(xp[n] + off + 16) : 0u};
+            mbf(c[n], af, bb);
+          }
         }
       }
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const int rl = g + (i >> 1) * 8, cc = 2 * q + (i & 1);
-        if (cc < T) ysh[cc * 16 + rl] = bf16r(c[i]);
+      for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const int rl = g + (i >> 1) * 8, cc = 8 * n + 2 * q + (i & 1);
+          if (cc < T) ysh[cc * 16 + rl] = bf16r(c[n][i]);
+        }
+    }
+    if (dir) {
+#pragma unroll
+      for (int kg = 0; kg < 2; ++kg) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) dcA[kg][j] = dcN[kg][j];
+        dscA[kg] = dscN[kg];
       }
     }
   }

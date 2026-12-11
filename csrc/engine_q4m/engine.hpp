@@ -416,7 +416,7 @@ class Engine {
     bool samp[4] = {false, false, false, false};
     bool m1[4] = {false, false, false, false};  // M1: the sequence's drafts are sampled from q
     int nd = 65536;
-    int row_group[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int row_group[16] = {0};  // TC2: rows of a batched cycle (up to 16)
   } bplan_;
   bool sel_needs_long() const;  // the launches being made now include the long-select kernels (engine max_seq beyond 65,536 rows and not the short-select variant)
   bool attn_lanes_ = true;  // speed hunt: batched cycles run the attention rows of different sequences in one launch per phase (set_attn_lanes)

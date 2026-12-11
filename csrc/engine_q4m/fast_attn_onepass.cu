@@ -136,8 +136,8 @@ void qsa_select_onepass(const QsOnePass& a, cudaStream_t s) {
     QS_CASE(1) QS_CASE(2) QS_CASE(3) QS_CASE(4) QS_CASE(5) QS_CASE(6) QS_CASE(7) QS_CASE(8)
 #undef QS_CASE
   }
-  // workspace layout: scores [8][ld] then the select kernel's int counter
-  pf_qsa_select_dec_rows(a.ws, a.ld, &a.ctl[0].pos, a.T, a.max_seq, a.sel, reinterpret_cast<int*>(a.ws + (size_t)8 * a.ld), s);
+  // workspace layout: scores [16][ld] then the select kernel's int counter
+  pf_qsa_select_dec_rows(a.ws, a.ld, &a.ctl[0].pos, a.T, a.max_seq, a.sel, reinterpret_cast<int*>(a.ws + (size_t)16 * a.ld), s);
 }
 // QB: batched cycle. Sequences are grouped by their row count T (one score launch per distinct T); the exact select is ONE launch over all rows of the cycle
 // (row r = the cycle's row r: scores at ws + r * ld, selection at sel + r * 2052, position ctl[r].pos).
@@ -152,7 +152,7 @@ void qsa_select_onepass_b(const QsOnePassLanes& l, cudaStream_t s) {
       throw std::runtime_error("qsa_select_onepass_b: the rows of the sequences must be consecutive");
     rows += a.T;
   }
-  if (rows > 8) throw std::runtime_error("qsa_select_onepass_b: at most 8 rows");
+  if (rows > ATTN_LANES) throw std::runtime_error("qsa_select_onepass_b: at most 16 rows");
   bool done[4] = {false, false, false, false};
   for (int i = 0; i < l.n; ++i) {
     if (done[i]) continue;
@@ -171,7 +171,7 @@ void qsa_select_onepass_b(const QsOnePassLanes& l, cudaStream_t s) {
   }
   const QsOnePass& a0 = l.a[0];
   pf_qsa_select_dec_rows_ctl(a0.ws, a0.ld, &a0.ctl[0].pos, (int)(sizeof(FastCtl) / sizeof(int32_t)), rows, a0.max_seq, a0.sel,
-                             reinterpret_cast<int*>(a0.ws + (size_t)8 * a0.ld), s);
+                             reinterpret_cast<int*>(a0.ws + (size_t)16 * a0.ld), s);
 }
-size_t qsa_onepass_ws_floats(int max_seq) { return (size_t)8 * pf_dec_ws_ld(max_seq) + 64; }
+size_t qsa_onepass_ws_floats(int max_seq) { return (size_t)16 * pf_dec_ws_ld(max_seq) + 64; }  // TC2: 16 score rows (batched cycle), then the select counter
 }  // namespace q4m

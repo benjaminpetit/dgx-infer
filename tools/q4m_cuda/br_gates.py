@@ -145,6 +145,7 @@ def do_e2e(a):
         st1 = eng.batch_stats()
         d = {k: st1.get(k, 0) - st0.get(k, 0) for k in ("br_cyc", "br_pld_seq", "br_pld_drafts", "br_pld_acc", "br_chain_seq", "cycles")}
         d.update({f"T{t}": st1.get(f"br_T{t}", 0) - st0.get(f"br_T{t}", 0) for t in range(2, 9)})
+        d.update({f"R{t}": st1.get(f"br_R{t}", 0) - st0.get(f"br_R{t}", 0) for t in range(2, 17)})  # TC2: cycles by total rows
         print("batch counters", d, flush=True)
         for k, nm in enumerate(seqs):
             ref = refs[nm]

@@ -1,5 +1,5 @@
 #pragma once
-// TC1 (docs/qwen4_tc_stage1_plan.md): row-invariant tensor-core kernels for the main model's T = 1 decode and verify rows (T <= 8).
+// TC1 (docs/qwen4_tc_stage1_plan.md): row-invariant tensor-core kernels for the main model's T = 1 decode and verify rows (T <= 8; TC2: T <= 16, two n8 column tiles).
 // Switch DGXI_TC_ROWS=1 (read once per process, default OFF). When on, the existing launchers (gemv, rgemv, hc_down / hc_up_mix,
 // rhc_down / rhc_up_mix, moe_gate_up / moe_down_combine, rmoe_gate_up / rmoe_down_combine, the SH2 recompute) hand every call whose
 // weights are registered main-model weights to these kernels; everything else (drafters, test seams with other weights) is unchanged.
@@ -19,6 +19,7 @@ struct TcSeg {
   uint8_t fmt, epi;
   bf16* y;
   int ystride;
+  const uint8_t* wr = nullptr;  // TC2: the load-time repack of w (filled by tc_gemv from the registry)
 };
 struct TcGemvP {
   TcSeg seg[4];
@@ -57,6 +58,7 @@ struct TcHcP {
   bf16* inj = nullptr;  // [T][8]
   bf16* dbg_xn = nullptr;
   bf16* dbg_lowrank = nullptr;
+  const uint8_t *down_r = nullptr, *inj_r = nullptr, *up_r = nullptr;  // TC2: the load-time repacks of down / inject / up (filled by tc_hc_down / tc_hc_up from the registry)
 };
 struct TcMoeP {
   int T = 1;
@@ -69,9 +71,10 @@ struct TcMoeP {
   const float* wts;
   const int32_t* u_exp;
   const uint32_t* u_mask;
-  const int8_t* u_slot;  // [64][8]
+  const int8_t* u_slot;  // [128][8] for T <= 8, [128][16] above
   const int32_t* n_u;
   const uint8_t *w13, *s13, *w2, *s2;
+  const uint8_t *w13r = nullptr, *w2r = nullptr;  // TC2: load-time repacks of the experts (DGXI_TC_REPACK=2)
   const float* qs;
   const bf16 *shg, *shu, *shd;
   bf16* hq;     // bf16 [T][9][512]
@@ -85,7 +88,20 @@ struct TcMoeP {
   bf16* dbg_routed = nullptr;
 };
 
+// the most rows one TC launch takes (two n8 column tiles); the engine's row budget is TMAX
+constexpr int TCT = 16;
 bool tc_rows_on();
+// TC2: DGXI_TC_REPACK=1 (with DGXI_TC_ROWS=1; read once, default off): a repacked copy of the dense / lm_head / HC / PLE key-value weights in the fragment order of the MMA A operand;
+// =2 also the routed experts (about 16 GiB more)
+bool tc_repack_on();
+bool tc_repack_any();       // copies exist (a previous Engine of this process)
+void tc_repack_free_all();  // frees every copy and clears the registry (~Engine)
+bool tc_repack_experts_on();  // DGXI_TC_REPACK=2: the routed experts as well (about 16 GB)
+void tc_repack(const void* w, int rows, int rb, cudaStream_t);  // rb = row bytes (MXFP8: K, BF16: 2 K); idempotent
+const uint8_t* tc_repacked(const void* w);
+long tc_repack_verify(const void* w);  // differing bytes against an independent inverse mapping (-1: not repacked)
+size_t tc_repack_bytes();
+double tc_repack_ms();
 // main-model weight registry (Engine at load): the switch applies to calls whose weights are registered
 void tc_register(const void* p);
 bool tc_registered(const void* p);

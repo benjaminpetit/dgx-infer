@@ -1,7 +1,6 @@
 // Q9 concurrency stage 2: batched speculative verify across sequences (docs/qwen4_concurrency_plan.md section 3).
 //
-// One cycle for R decoding slots, K = 1: every sequence contributes its pending token and one draft (2 rows), the rows are laid out sequence-major (R x 2 <= 8 =
-// TMAX) and go through the row-parallel kernels together (HC, GEMV rows, router, union MoE, lm_head, the drafter's rows). The sequence-coupled pieces are
+// One cycle for R decoding slots, K = 1: every sequence contributes its pending token and one draft (2 rows), the rows are laid out sequence-major (R x 2 rows at K = 1; with the BR allocator up to the row budget: 8, or 16 with DGXI_TC_ROWS=1) and go through the row-parallel kernels together (HC, GEMV rows, router, union MoE, lm_head, the drafter's rows). The sequence-coupled pieces are
 // launched per sequence on that sequence's state with row-offset pointers: PLE gate / conv (history), GDN conv + recurrence (conv history, S, S2, parity), the
 // per-row attention (the slot's KV caches and compressed keys), accept, replay and commit, drafter control, first-draft pick. Every row kernel computes a row
 // from that row's inputs only (docs/qwen4_profile.md, Q5 G1), so the rows of one sequence are bitwise those of its solo verify.
@@ -30,7 +29,7 @@ namespace {
 using clk = std::chrono::steady_clock;
 double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
 
-// ===== BR: batched row allocator (docs/qwen4_results.md "BR"; default OFF: DGXI_BATCH_ROWS=1). Per cycle each sequence of a batched cycle gets T_i rows (sum <= TMAX = 8): the
+// ===== BR: batched row allocator (docs/qwen4_results.md "BR"; default OFF: DGXI_BATCH_ROWS=1). Per cycle each sequence of a batched cycle gets T_i rows (sum <= the row budget: 8, or 16 with DGXI_TC_ROWS=1): the
 // 2 rows of K = 1 plus spare rows from a per-sequence policy: a PLD copy proposal (L >= DGXI_PLD_MTP_MINLEN, history only, M1 off) or the MTP chain (K = T - 1 drafts, produced by
 // batched chain steps inside the graph). The choice uses only the histories and the per-sequence acceptance counters of earlier cycles (never the uniforms of the cycle), so the
 // verify of every row stays the T = 1 step of that row (greedy == solo) and the sampled rule is the one-hot rule of PLD2 / the MTP (distribution-exact).
@@ -47,6 +46,7 @@ const BrCfg& brc() {
     if (const char* e = std::getenv("DGXI_BATCH_ROWS_PMAX")) k.pmax = std::max(1, std::min(7, std::atoi(e)));
     if (const char* e = std::getenv("DGXI_BATCH_ROWS_PLD")) k.pld = std::atoi(e) != 0;
     if (const char* e = std::getenv("DGXI_BATCH_ROWS_WARM")) k.warm = std::atoi(e) != 0;
+    if (tc_rows_on()) k.rm = 1.7, k.rp = 1.4;  // TC2: a row on the TC kernels costs about half (marginal verify row ~1.1-1.3 ms + the chain share)
     if (const char* e = std::getenv("DGXI_BATCH_ROWS_RM")) k.rm = std::atof(e);
     if (const char* e = std::getenv("DGXI_BATCH_ROWS_RP")) k.rp = std::atof(e);
     if (const char* e = std::getenv("DGXI_BATCH_ROWS_MARGIN")) k.margin = std::atof(e);
@@ -80,7 +80,7 @@ struct BrState {
   FastCtl* mctl1 = nullptr;  // chain controls of the batched chain steps [4]
   bf16* chx = nullptr;       // chain rows [4][H4]
   int32_t* pd = nullptr;     // pinned PLD drafts [4][8]
-  long cyc = 0, seqcyc = 0, pld_seq = 0, pld_acc = 0, pld_drafts = 0, chain_cyc = 0, hist[9] = {0}, lazy_cap = 0;
+  long cyc = 0, seqcyc = 0, pld_seq = 0, pld_acc = 0, pld_drafts = 0, chain_cyc = 0, hist[9] = {0}, rowhist[17] = {0}, lazy_cap = 0;  // rowhist: batched cycles by total rows (TC2)
   double lazy_ms = 0;
 } g_br;
 const FastCtl* g_mctl_over = nullptr;  // the chain step's drafter controls (spec_launch_mtp_rows_b)
@@ -112,8 +112,19 @@ struct BrIn {
 };
 // Greedy row allocation: rows are added (best marginal accepted tokens per ms first) while the marginal gain per ms beats the tokens per ms of the cycle. cap[i] = most rows of i.
 // MTP ladder: P_k = prod of the first k conditional acceptances; PLD ladder: p^k. Cycle time = base(n) + spare rows x row cost (measured: 26.1 / 33.0 / 40.7 ms for 2 / 3 / 4 sequences at K = 1).
+// TC2: the cycle's row budget: 8 (the CUDA-core row kernels) or, with DGXI_TC_ROWS=1, 16 (two n8 tiles); DGXI_BATCH_ROWS_BUDGET lowers it (bench seam)
+int br_budget() {
+  static const int b = [] {
+    int v = tc_rows_on() ? 16 : 8;
+    if (const char* e = std::getenv("DGXI_BATCH_ROWS_BUDGET")) v = std::max(2, std::min(v, std::atoi(e)));
+    return v;
+  }();
+  return b;
+}
 void br_alloc(int n, const BrIn* in, const int* cap, int* T, int mode) {
-  static const double base_n[5] = {0, 20.2, 26.1, 33.0, 40.7};
+  static const double base_off[5] = {0, 20.2, 26.1, 33.0, 40.7};
+  static const double base_tc[5] = {0, 23.3, 27.95, 33.96, 39.2};  // TC1 stage0 (K = 1 per sequence)
+  const double* base_n = tc_rows_on() ? base_tc : base_off;
   const BrCfg& c = brc();
   auto P = [&](int i, int k) {
     if (in[i].pm > 0) return std::pow(in[i].pp, k);
@@ -130,13 +141,13 @@ void br_alloc(int n, const BrIn* in, const int* cap, int* T, int mode) {
   if (mode == 2) {  // test seam: random mixes (host RNG, independent of every device value): rows are added to random sequences, each step stops with probability 1/6
     static uint64_t rs = 0x9e3779b97f4a7c15ull;
     auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (unsigned)(rs >> 33); };
-    while (rows < 8 && rnd() % 6) {
+    while (rows < br_budget() && rnd() % 6) {
       const int i = rnd() % n;
       if (T[i] < cap[i] && (in[i].ext || in[i].pm > 0)) ++T[i], ++rows;
     }
     return;
   }
-  while (rows < 8) {
+  while (rows < br_budget()) {
     double E = 0, C = base_n[n];
     for (int i = 0; i < n; ++i) {
       E += 1;
@@ -350,7 +361,7 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
       // compressed keys of every sequence (each sequence's keys are read once for all its rows), ONE exact long select over all rows (row r at its own ctl[r].pos),
       // the lane attention. Per row bitwise the per-row path (docs/qwen4_results.md QS.2 / QB); works in both graph variants (no long-select dependence).
       for (int i = 0; i < P.n; ++i)  // the rows of the sequences are consecutive from row 0 (the 8-row score workspace is indexed by cycle row)
-        if (P.row0[i] != (i ? P.row0[i - 1] + P.T[i - 1] : 0) || P.row0[i] + P.T[i] > ATTN_LANES) throw std::runtime_error("QB: batched rows must be consecutive from row 0 and at most 8");
+        if (P.row0[i] != (i ? P.row0[i - 1] + P.T[i - 1] : 0) || P.row0[i] + P.T[i] > ATTN_LANES) throw std::runtime_error("QB: batched rows must be consecutive from row 0 and at most ATTN_LANES (16)");
       int maxT = 0;
       for (int i = 0; i < P.n; ++i) maxT = std::max(maxT, P.T[i]);
       AttnLanes al{};
@@ -488,6 +499,26 @@ void Engine::spec_launch_layer_rows_b(int L, const bf16* Xin, bf16* Xout, const 
   ma.Xm = B.Xm;
   ma.inj = B.inj_m;
   ma.Xout = Xout;
+  if (T > 8 && !tc_rows_on()) throw std::runtime_error("spec_launch_layer_rows_b: more than 8 rows need DGXI_TC_ROWS=1");
+  if (mtp && T > 8) {
+    // TC2: the drafter's CUDA-core MoE takes at most 8 rows: chunks of 8 rows, each with its own top-k, union and kernels (every row's arithmetic is its own)
+    for (int t0 = 0; t0 < T; t0 += 8) {
+      RMoeArgs c = ma;
+      c.T = std::min(8, T - t0);
+      c.bi += (size_t)t0 * H;
+      c.rlog += (size_t)t0 * 264;
+      c.ids += (size_t)t0 * 8;
+      c.wts += (size_t)t0 * 8;
+      c.hq += (size_t)t0 * (TOPK + 1) * INTER / 2;  // bf16 [T][9][512] inside the f32-sized buffer
+      c.Xm += (size_t)t0 * H4;
+      c.inj += (size_t)t0 * 8;
+      c.Xout += (size_t)t0 * H4;
+      rmoe_topk(c, s);
+      rmoe_gate_up(c, s);
+      rmoe_down_combine(c, s);
+    }
+    return;
+  }
   rmoe_topk(ma, s);
   rmoe_gate_up(ma, s);
   rmoe_down_combine(ma, s);
@@ -887,6 +918,7 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   for (int k = n; k < 4; ++k) g_br_chk[k] = 0;
   P.rows = rows;
   bplan_ = P;
+  g_br.rowhist[std::min(rows, 16)] += 1;
   const uint32_t pat = br_pat(n, Tk, chk);
   if (pat) {
     g_br.cyc += 1;
@@ -1157,6 +1189,7 @@ std::map<std::string, double> Engine::batch_stats() {
   r["br_pld_acc"] = (double)g_br.pld_acc;
   r["br_chain_seq"] = (double)g_br.chain_cyc;
   for (int t = 2; t <= 8; ++t) r["br_T" + std::to_string(t)] = (double)g_br.hist[t];
+  for (int t = 2; t <= 16; ++t) r["br_R" + std::to_string(t)] = (double)g_br.rowhist[t];  // TC2: batched cycles with t rows in total
   r["br_patterns"] = (double)g_br_pat.size();
   r["br_lazy_cap"] = (double)g_br.lazy_cap;
   r["br_lazy_ms"] = g_br.lazy_ms;

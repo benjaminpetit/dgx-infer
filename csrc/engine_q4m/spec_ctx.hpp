@@ -110,7 +110,7 @@ struct Engine::SpecCtx {
   bf16 *XA = nullptr, *XB = nullptr, *XF = nullptr;
   float *am_val = nullptr;
   int* am_idx = nullptr;
-  bf16* logits = nullptr;  // [8][V] verify logits
+  bf16* logits = nullptr;  // [TMAX][V] verify logits
   bf16 *mx2 = nullptr, *mrows = nullptr, *hrow = nullptr, *mlogits = nullptr;
   bf16 *g_qkv = nullptr, *g_conv = nullptr, *g_ba = nullptr;
   RowBufs rb{}, mb{};

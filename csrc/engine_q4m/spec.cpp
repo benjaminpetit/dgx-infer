@@ -42,9 +42,16 @@ struct AutoKModel {
 };
 constexpr AutoKModel kAutoKOld = {18.2, 2.6, 0.8, 0.0, {0.82, 0.55, 0.45, 0.40, 0.40}};
 constexpr AutoKModel kAutoKNew = {17.6, 2.3, 0.83, 0.2, {0.82, 0.55, 0.45, 0.40, 0.40}};
+// TC2: with DGXI_TC_ROWS=1 the verify rows are cheaper: fixed-K cycle times (T = K + 1 = 2..6, mean of strata128 and l32k, repacked weights) 23.1 / 26.9 / 30.6 /
+// 34.2 / 37.8 ms against 22.5 / 27.0 / 31.6 / 35.6 / 39.9 off: slope 3.67 ms per draft instead of 4.2, so row = 1.7 (chain and lm_head unchanged) and base = 18.3.
+// Same priors, same history-only inputs: only the cost side moves. DGXI_AUTOK_CONSTS=old / new still force a table.
+constexpr AutoKModel kAutoKTc = {18.3, 1.7, 0.83, 0.2, {0.82, 0.55, 0.45, 0.40, 0.40}};
 const AutoKModel& autok_model() {
   const char* e = std::getenv("DGXI_AUTOK_CONSTS");
-  return (e && std::string(e) == "old") ? kAutoKOld : kAutoKNew;
+  if (e && std::string(e) == "old") return kAutoKOld;
+  if (e && std::string(e) == "new") return kAutoKNew;
+  if (e && std::string(e) == "tc") return kAutoKTc;
+  return tc_rows_on() ? kAutoKTc : kAutoKNew;
 }
 
 // per-stage GPU timing (spec_profile): eager launches with an event after each stage; off in normal runs
@@ -140,9 +147,9 @@ void Engine::spec_alloc() {
     B.rlog = S.take<bf16>((size_t)TMAX * 264);
     B.ids = S.take<int32_t>((size_t)TMAX * 8);
     B.wts = S.take<float>((size_t)TMAX * 8);
-    B.u_exp = S.take<int32_t>(64);
-    B.u_mask = S.take<uint32_t>(64);
-    B.u_slot = S.take<int8_t>(64 * 8);
+    B.u_exp = S.take<int32_t>(128);
+    B.u_mask = S.take<uint32_t>(128);
+    B.u_slot = S.take<int8_t>(128 * 16);
     B.n_u = S.take<int32_t>(4);
     B.hq = S.take<float>((size_t)TMAX * 9 * INTER);
     B.hd = S.take<bf16>((size_t)TMAX * 9 * INTER);

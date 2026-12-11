@@ -1239,9 +1239,9 @@ MoeBufs moe_bufs() {
   b.inj = dalloc<bf16>(TCM * 8);
   b.ids = dalloc<int32_t>(TCM * 8);
   b.wts = dalloc<float>(TCM * 8);
-  b.u_exp = dalloc<int32_t>(2 * 64);
-  b.u_mask = dalloc<uint32_t>(2 * 64);
-  b.u_slot = dalloc<int8_t>(2 * 64 * 8);
+  b.u_exp = dalloc<int32_t>(2 * 128);  // TC2: 16 rows
+  b.u_mask = dalloc<uint32_t>(2 * 128);
+  b.u_slot = dalloc<int8_t>(2 * 128 * 16);
   b.n_u = dalloc<int32_t>(2 * 4);
   b.hq = dalloc<float>(TCM * NSL * INTER);
   b.Xout = dalloc<bf16>(TCM * H4);
@@ -1266,9 +1266,9 @@ RMoeArgs cur_args(const W& w, MoeBufs& b, int r0, int n, int grp) {
   a.rlog = b.rlog + (size_t)r0 * 264;
   a.ids = b.ids + r0 * 8;
   a.wts = b.wts + r0 * 8;
-  a.u_exp = b.u_exp + grp * 64;
-  a.u_mask = b.u_mask + grp * 64;
-  a.u_slot = b.u_slot + grp * 64 * 8;
+  a.u_exp = b.u_exp + grp * 128;
+  a.u_mask = b.u_mask + grp * 128;
+  a.u_slot = b.u_slot + grp * 128 * 16;
   a.n_u = b.n_u + grp * 4;
   a.w13 = w.w13;
   a.s13 = w.s13;
@@ -2331,6 +2331,446 @@ void run_eng(const W& w, int reps) {
   printf("ENG RESULT: %d failures\n", fails);
 }
 
+
+// ================================================================================================ TC2: 9..16 rows (two n8 column tiles)
+// Every engine TC kernel at T = 9..16 against (a) every row alone (T = 1) and (b) the prototype's two-tile kernels where one exists; timings per T.
+void run_eng16(const W& w, int reps) {
+  printf("\n=== TC2 engine kernels at 9..16 rows: row alone == row in the batch, and timings ===\n");
+  std::mt19937 rng(4242);
+  int fails = 0;
+  const int TT = 16;
+  struct D {
+    const char* name;
+    const uint8_t *wt, *sc;
+    int N, K;
+  };
+  const D ds[] = {{"gdn in_proj qkv+z", w.gin, w.gin_s, w.n_gin, 2048},
+                  {"attn in_proj q+k+v", w.qin, w.qin_s, w.n_qin, 2048},
+                  {"gdn out_proj", w.gout, w.gout_s, 2048, 4096},
+                  {"attn o_proj", w.qo, w.qo_s, 2048, 4096}};
+  bf16* x = dalloc<bf16>((size_t)TT * 4096);
+  bf16* y = dalloc<bf16>((size_t)TT * 16384);
+  bf16* y1 = dalloc<bf16>((size_t)16384);
+  bf16* yv = dalloc<bf16>((size_t)TT * 16384);
+  for (const D& d : ds) {
+    const int K = d.K, N = d.N;
+    CK(cudaMemcpy(x, randn_bf((size_t)TT * K, 1.f, rng).data(), (size_t)TT * K * 2, cudaMemcpyHostToDevice));
+    auto eng = [&](int T, const bf16* xp, bf16* yy) {
+      TcGemvP p{};
+      p.nseg = 1;
+      p.seg[0] = TcSeg{d.wt, d.sc, N, GFMT_MXFP8, EPI_STORE, yy, N};
+      p.K = K;
+      p.T = T;
+      p.x = xp;
+      p.xstride = K;
+      tc_gemv_q(p, 0);
+    };
+    eng(TT, x, y);
+    CK(cudaDeviceSynchronize());
+    auto h16 = dl(reinterpret_cast<uint16_t*>(y), (size_t)TT * N);
+    int bad = 0;
+    for (int t = 0; t < TT; ++t) {
+      eng(1, x + (size_t)t * K, y1);
+      CK(cudaDeviceSynchronize());
+      auto h1 = dl(reinterpret_cast<uint16_t*>(y1), (size_t)N);
+      bad += memcmp(h1.data(), &h16[(size_t)t * N], (size_t)N * 2) != 0;
+    }
+    for (int T = 9; T < TT; ++T) {  // every T in 9..15: the first T rows equal the T = 16 rows
+      eng(T, x, yv);
+      CK(cudaDeviceSynchronize());
+      auto hv = dl(reinterpret_cast<uint16_t*>(yv), (size_t)T * N);
+      bad += memcmp(hv.data(), h16.data(), (size_t)T * N * 2) != 0;
+    }
+    fails += bad;
+    printf("ENG16 DENSE %-20s row alone / T = 9..15 prefix == T = 16: %d differ\n", d.name, bad);
+    for (int T : {8, 12, 16}) printf("ENG16 DENSE %-20s T=%2d %7.1f us\n", d.name, T, time_us([&] { eng(T, x, y); }, reps));
+  }
+  {  // lm_head (synthetic) + argmax
+    const int N = VOCAB, K = 2048;
+    bf16* wt = dalloc<bf16>((size_t)N * K);
+    fill_bf_kernel<<<4096, 256>>>(wt, (size_t)N * K, 5u, 0.02f);
+    bf16* hx = dalloc<bf16>((size_t)TT * K);
+    CK(cudaMemcpy(hx, randn_bf((size_t)TT * K, 1.f, rng).data(), (size_t)TT * K * 2, cudaMemcpyHostToDevice));
+    bf16* he = dalloc<bf16>((size_t)TT * N);
+    bf16* h1 = dalloc<bf16>((size_t)N);
+    float* amv = dalloc<float>(TT * 4096);
+    int* ami = dalloc<int>(TT * 4096);
+    auto eng = [&](int T, const bf16* xp, bf16* yy) {
+      TcGemvP p{};
+      p.nseg = 1;
+      p.seg[0] = TcSeg{reinterpret_cast<const uint8_t*>(wt), nullptr, N, GFMT_BF16, EPI_ARGMAX, yy, N};
+      p.K = K;
+      p.T = T;
+      p.x = xp;
+      p.xstride = K;
+      p.am_val = amv;
+      p.am_idx = ami;
+      p.am_stride = 4096;
+      return tc_gemv_q(p, 0);
+    };
+    const int nb = eng(TT, hx, he);
+    CK(cudaDeviceSynchronize());
+    auto hl = dl(reinterpret_cast<uint16_t*>(he), (size_t)TT * N);
+    auto av = dl(amv, TT * 4096);
+    auto ai = dl(ami, TT * 4096);
+    int am_bad = 0, bad = 0;
+    for (int t = 0; t < TT; ++t) {
+      float bv = -INFINITY;
+      int bi = INT_MAX;
+      for (int n = 0; n < N; ++n) {
+        const float v = bf2f(hl[(size_t)t * N + n]);
+        if (v > bv) bv = v, bi = n;
+      }
+      float mv = -INFINITY;
+      int mi = INT_MAX;
+      for (int b = 0; b < nb; ++b) {
+        const float v = av[t * 4096 + b];
+        const int i = ai[t * 4096 + b];
+        if (v > mv || (v == mv && i < mi)) mv = v, mi = i;
+      }
+      am_bad += mi != bi;
+    }
+    for (int t = 0; t < TT; t += 3) {
+      eng(1, hx + (size_t)t * K, h1);
+      CK(cudaDeviceSynchronize());
+      auto a1 = dl(reinterpret_cast<uint16_t*>(h1), (size_t)N);
+      bad += memcmp(a1.data(), &hl[(size_t)t * N], (size_t)N * 2) != 0;
+    }
+    fails += am_bad + bad;
+    printf("ENG16 HEAD argmax partials (%d blocks) == host argmax: %d / 16 wrong; row alone: %d / 6 differ\n", nb, am_bad, bad);
+    for (int T : {8, 12, 16}) printf("ENG16 HEAD T=%2d %8.1f us\n", T, time_us([&] { eng(T, hx, he); }, std::max(5, reps / 3)));
+    cudaFree(wt);
+  }
+  {  // HC
+    bf16* X = dalloc<bf16>((size_t)TT * H4);
+    CK(cudaMemcpy(X, randn_bf((size_t)TT * H4, 1.f, rng).data(), (size_t)TT * H4 * 2, cudaMemcpyHostToDevice));
+    float *pe = dalloc<float>(TT * 4 * NRH), *re = dalloc<float>(TT * 4), *p1 = dalloc<float>(4 * NRH), *r1 = dalloc<float>(4);
+    bf16 *be = dalloc<bf16>(TT * H), *ie = dalloc<bf16>(TT * 8), *b1 = dalloc<bf16>(H), *i1 = dalloc<bf16>(8);
+    auto eargs = [&](int T, const bf16* Xp, float* part, float* rr, bf16* bi, bf16* inj) {
+      return TcHcP{T, Xp, w.hcn, 1e-6f, reinterpret_cast<const bf16*>(w.hcd), reinterpret_cast<const bf16*>(w.hcd) + (size_t)LOWRANK * H4,
+                   reinterpret_cast<const bf16*>(w.hcu), part, rr, bi, nullptr, inj, nullptr, nullptr};
+    };
+    TcHcP ea = eargs(TT, X, pe, re, be, ie);
+    tc_hc_down(ea, 0);
+    tc_hc_up(ea, 0);
+    CK(cudaDeviceSynchronize());
+    auto hpe = dl(pe, TT * 4 * NRH);
+    auto hbe = dl(reinterpret_cast<uint16_t*>(be), TT * H);
+    auto hie = dl(reinterpret_cast<uint16_t*>(ie), TT * 8);
+    int bad = 0;
+    for (int t = 0; t < TT; ++t) {
+      TcHcP a1 = eargs(1, X + (size_t)t * H4, p1, r1, b1, i1);
+      tc_hc_down(a1, 0);
+      tc_hc_up(a1, 0);
+      CK(cudaDeviceSynchronize());
+      auto q1 = dl(p1, 4 * NRH);
+      auto bb = dl(reinterpret_cast<uint16_t*>(b1), H);
+      auto ii = dl(reinterpret_cast<uint16_t*>(i1), 8);
+      bad += memcmp(q1.data(), &hpe[(size_t)t * 4 * NRH], q1.size() * 4) || memcmp(bb.data(), &hbe[(size_t)t * H], H * 2) || memcmp(ii.data(), &hie[t * 8], 8 * 2);
+    }
+    fails += bad;
+    printf("ENG16 HC row alone == row in T = 16 (part, bi, inj): %d / 16 differ\n", bad);
+    for (int T : {8, 12, 16}) {
+      TcHcP e2 = eargs(T, X, pe, re, be, ie);
+      printf("ENG16 HC pair T=%2d %6.1f us\n", T, time_us([&] { tc_hc_down(e2, 0); tc_hc_up(e2, 0); }, reps));
+    }
+  }
+  {  // MoE
+    if (tc_repack_experts_on()) {  // DGXI_TC_REPACK=2: the direct expert kernels (checked against the prototype and row-alone below)
+      tc_repack(w.w13, 256 * 1024, 1024, 0);
+      tc_repack(w.w2, 256 * 2048, 256, 0);
+      printf("ENG16 MOE experts repacked: bytes differing w13 %ld, w2 %ld\n", tc_repack_verify(w.w13), tc_repack_verify(w.w2));
+    }
+    MoeBufs b = moe_bufs();
+    bf16* e_hq = dalloc<bf16>((size_t)TT * NSL * INTER);
+    uint8_t* e_hc = dalloc<uint8_t>(TT * 8 * 256);
+    uint8_t* e_hs = dalloc<uint8_t>(TT * 8 * 32);
+    bf16* e_X = dalloc<bf16>((size_t)TT * H4);
+    bf16* o_hq = dalloc<bf16>((size_t)NSL * INTER);
+    uint8_t* o_hc = dalloc<uint8_t>(8 * 256);
+    uint8_t* o_hs = dalloc<uint8_t>(8 * 32);
+    bf16* o_X = dalloc<bf16>((size_t)H4);
+    struct Cfg {
+      int nseq, rps;
+    };
+    for (const Cfg cf : {Cfg{4, 3}, Cfg{4, 4}, Cfg{2, 8}, Cfg{1, 8}}) {
+      const int T = cf.nseq * cf.rps;
+      auto rows = gen_rows(cf.nseq, cf.rps, rng);
+      CK(cudaMemcpy(b.bi, randn_bf((size_t)T * H, 1.f, rng).data(), (size_t)T * H * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(b.Xm, randn_bf((size_t)T * H4, 1.f, rng).data(), (size_t)T * H4 * 2, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(b.inj, randn_bf((size_t)T * 8, 1.f, rng).data(), (size_t)T * 8 * 2, cudaMemcpyHostToDevice));
+      std::vector<uint16_t> rl((size_t)T * 264);
+      std::uniform_real_distribution<float> U(0, 1);
+      std::normal_distribution<float> Nn(0, 1);
+      for (int t = 0; t < T; ++t) {
+        for (int e = 0; e < 264; ++e) rl[t * 264 + e] = f2bf(-3.f + 0.5f * Nn(rng));
+        for (int e : rows[t]) rl[t * 264 + e] = f2bf(1.f + 0.5f * U(rng));
+        rl[t * 264 + NE] = f2bf(Nn(rng));
+      }
+      CK(cudaMemcpy(b.rlog, rl.data(), rl.size() * 2, cudaMemcpyHostToDevice));
+      RMoeArgs ca = cur_args(w, b, 0, T, 0);
+      rmoe_topk(ca, 0);  // the engine's union tables for T rows (stride 16 above 8 rows)
+      CK(cudaDeviceSynchronize());
+      auto ids = dl(b.ids, (size_t)T * 8);
+      auto nu = dl(b.n_u, 4);
+      CK(cudaMemcpy(b.t_wts, b.wts, (size_t)T * 8 * 4, cudaMemcpyDeviceToDevice));
+      TUnion un = build_union(ids, T);
+      upload_union(b, un);
+      TMoe ta = tc_args(w, b, T);
+      tc_gu(ta);
+      tc_dn(ta);
+      TcMoeP ea{};
+      ea.T = T;
+      ea.t1 = false;
+      ea.maxu = std::min(128, T * 8);
+      ea.bi = b.bi;
+      ea.rlog = b.rlog;
+      ea.rlog_stride = 264;
+      ea.ids = b.ids;
+      ea.wts = b.wts;
+      ea.u_exp = b.u_exp;
+      ea.u_mask = b.u_mask;
+      ea.u_slot = b.u_slot;
+      ea.n_u = b.n_u;
+      ea.w13 = w.w13;
+      ea.s13 = w.s13;
+      ea.w2 = w.w2;
+      ea.s2 = w.s2;
+      ea.qs = w.qs;
+      ea.shg = reinterpret_cast<const bf16*>(w.shgu);
+      ea.shu = reinterpret_cast<const bf16*>(w.shgu) + 512 * H;
+      ea.shd = reinterpret_cast<const bf16*>(w.shd);
+      ea.hq = e_hq;
+      ea.hc = e_hc;
+      ea.hs = e_hs;
+      ea.Xm = b.Xm;
+      ea.inj = b.inj;
+      ea.Xout = e_X;
+      tc_moe_gate_up(ea, 0);
+      tc_moe_down(ea, 0);
+      CK(cudaGetLastError());
+      CK(cudaDeviceSynchronize());
+      int bad = 0;
+      auto bitd = [&](const void* a, const void* c, size_t bytes) {
+        std::vector<uint8_t> ha(bytes), hb(bytes);
+        CK(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hb.data(), c, bytes, cudaMemcpyDeviceToHost));
+        return (int)(memcmp(ha.data(), hb.data(), bytes) != 0);
+      };
+      const int bp = bitd(b.t_hq, e_hq, (size_t)T * NSL * INTER * 2) + bitd(b.t_hc, e_hc, (size_t)T * 8 * 256) + bitd(b.t_hs, e_hs, (size_t)T * 8 * 32) +
+                     bitd(b.t_Xout, e_X, (size_t)T * H4 * 2);
+      auto hqe = dl(reinterpret_cast<uint16_t*>(e_hq), (size_t)T * NSL * INTER);
+      auto xe = dl(reinterpret_cast<uint16_t*>(e_X), (size_t)T * H4);
+      for (int t = 0; t < T; ++t) {
+        TcMoeP a1 = ea;
+        a1.T = 1;
+        a1.t1 = true;
+        a1.maxu = 8;
+        a1.bi = b.bi + (size_t)t * H;
+        a1.rlog = b.rlog + (size_t)t * 264;
+        a1.rlog_stride = 0;
+        a1.ids = b.ids + t * 8;
+        a1.wts = b.wts + t * 8;
+        a1.hq = o_hq;
+        a1.hc = o_hc;
+        a1.hs = o_hs;
+        a1.Xm = b.Xm + (size_t)t * H4;
+        a1.inj = b.inj + t * 8;
+        a1.Xout = o_X;
+        tc_moe_gate_up(a1, 0);
+        tc_moe_down(a1, 0);
+        CK(cudaDeviceSynchronize());
+        auto h1 = dl(reinterpret_cast<uint16_t*>(o_hq), (size_t)NSL * INTER);
+        auto x1 = dl(reinterpret_cast<uint16_t*>(o_X), (size_t)H4);
+        bad += memcmp(h1.data(), &hqe[(size_t)t * NSL * INTER], h1.size() * 2) || memcmp(x1.data(), &xe[(size_t)t * H4], x1.size() * 2);
+      }
+      fails += bad + bp;
+      printf("ENG16 MOE %dx%d T=%d (union %d): engine == prototype (4 buffers, %d differ); row alone (T = 1 mode): %d / %d differ; %.1f us\n", cf.nseq, cf.rps, T,
+             nu[0], bp, bad, T, time_us([&] { tc_moe_gate_up(ea, 0); tc_moe_down(ea, 0); }, reps));
+    }
+  }
+  printf("ENG16 RESULT: %d failures\n", fails);
+}
+
+
+
+// ================================================================================================ TC2: repacked weights, direct-fragment kernels
+// Needs DGXI_TC_ROWS=1 DGXI_TC_REPACK=1 in the environment. For every dense matrix, the lm_head and HC: the ring-path output first (weights not repacked yet), then
+// tc_repack + the byte-for-byte check + the direct-path output, which must be bitwise the ring path for every T 1..16; timings of both.
+void run_dir(const W& w, int reps) {
+  printf("\n=== TC2 repacked weights (DIR kernels) vs the ring path: bitwise and timing (repack %s) ===\n", tc_repack_on() ? "ON" : "OFF: set DGXI_TC_ROWS=1 DGXI_TC_REPACK=1");
+  std::mt19937 rng(777);
+  int fails = 0;
+  const int TT = 16;
+  struct D {
+    const char* name;
+    const uint8_t *wt, *sc;
+    int N, K;
+  };
+  const D ds[] = {{"gdn in_proj qkv+z", w.gin, w.gin_s, w.n_gin, 2048},
+                  {"attn in_proj q+k+v", w.qin, w.qin_s, w.n_qin, 2048},
+                  {"gdn out_proj", w.gout, w.gout_s, 2048, 4096},
+                  {"attn o_proj", w.qo, w.qo_s, 2048, 4096}};
+  bf16* x = dalloc<bf16>((size_t)TT * 4096);
+  bf16* yr = dalloc<bf16>((size_t)TT * 16384);
+  bf16* yd = dalloc<bf16>((size_t)TT * 16384);
+  for (const D& d : ds) {
+    const int K = d.K, N = d.N;
+    CK(cudaMemcpy(x, randn_bf((size_t)TT * K, 1.f, rng).data(), (size_t)TT * K * 2, cudaMemcpyHostToDevice));
+    auto eng = [&](int T, bf16* yy) {
+      TcGemvP p{};
+      p.nseg = 1;
+      p.seg[0] = TcSeg{d.wt, d.sc, N, GFMT_MXFP8, EPI_STORE, yy, N};
+      p.K = K;
+      p.T = T;
+      p.x = x;
+      p.xstride = K;
+      tc_gemv_q(p, 0);
+    };
+    std::vector<std::vector<uint16_t>> ring(TT + 1);
+    for (int T = 1; T <= TT; ++T) {
+      eng(T, yr);
+      CK(cudaDeviceSynchronize());
+      ring[T] = dl(reinterpret_cast<uint16_t*>(yr), (size_t)T * N);
+    }
+    double t_ring[3];
+    int ti = 0;
+    for (int T : {1, 4, 16}) t_ring[ti++] = time_us([&] { eng(T, yr); }, reps);
+    tc_repack(d.wt, N, K, 0);
+    const long bad_bytes = tc_repack_verify(d.wt);
+    int bad = 0;
+    for (int T = 1; T <= TT; ++T) {
+      eng(T, yd);
+      CK(cudaDeviceSynchronize());
+      auto h = dl(reinterpret_cast<uint16_t*>(yd), (size_t)T * N);
+      bad += memcmp(h.data(), ring[T].data(), h.size() * 2) != 0;
+    }
+    fails += bad + (bad_bytes != 0);
+    printf("ENGDIR DENSE %-20s repack bytes differing: %ld; direct == ring for T = 1..16: %d / 16 differ\n", d.name, bad_bytes, bad);
+    ti = 0;
+    for (int T : {1, 4, 16}) printf("ENGDIR DENSE %-20s T=%2d ring %7.1f us | direct %7.1f us\n", d.name, T, t_ring[ti++], time_us([&] { eng(T, yd); }, reps));
+  }
+  {  // lm_head (synthetic) with ARGMAX
+    const int N = VOCAB, K = 2048;
+    bf16* wt = dalloc<bf16>((size_t)N * K);
+    fill_bf_kernel<<<4096, 256>>>(wt, (size_t)N * K, 5u, 0.02f);
+    bf16* hx = dalloc<bf16>((size_t)TT * K);
+    CK(cudaMemcpy(hx, randn_bf((size_t)TT * K, 1.f, rng).data(), (size_t)TT * K * 2, cudaMemcpyHostToDevice));
+    bf16* he = dalloc<bf16>((size_t)TT * N);
+    float* amv = dalloc<float>(TT * 4096);
+    int* ami = dalloc<int>(TT * 4096);
+    auto eng = [&](int T, bf16* yy) {
+      TcGemvP p{};
+      p.nseg = 1;
+      p.seg[0] = TcSeg{reinterpret_cast<const uint8_t*>(wt), nullptr, N, GFMT_BF16, EPI_ARGMAX, yy, N};
+      p.K = K;
+      p.T = T;
+      p.x = hx;
+      p.xstride = K;
+      p.am_val = amv;
+      p.am_idx = ami;
+      p.am_stride = 4096;
+      return tc_gemv_q(p, 0);
+    };
+    std::vector<std::vector<uint16_t>> ring(TT + 1);
+    for (int T : {1, 2, 5, 8, 9, 16}) {
+      eng(T, he);
+      CK(cudaDeviceSynchronize());
+      ring[T] = dl(reinterpret_cast<uint16_t*>(he), (size_t)T * N);
+    }
+    double t_ring[3];
+    int ti = 0;
+    for (int T : {1, 8, 16}) t_ring[ti++] = time_us([&] { eng(T, he); }, std::max(5, reps / 3));
+    tc_repack(wt, N, 2 * K, 0);
+    const long bad_bytes = tc_repack_verify(wt);
+    int bad = 0, am_bad = 0;
+    for (int T : {1, 2, 5, 8, 9, 16}) {
+      const int nb = eng(T, he);
+      CK(cudaDeviceSynchronize());
+      auto h = dl(reinterpret_cast<uint16_t*>(he), (size_t)T * N);
+      bad += memcmp(h.data(), ring[T].data(), h.size() * 2) != 0;
+      auto av = dl(amv, TT * 4096);
+      auto ai = dl(ami, TT * 4096);
+      for (int t = 0; t < T; ++t) {
+        float bv = -INFINITY;
+        int bi = INT_MAX;
+        for (int n = 0; n < N; ++n) {
+          const float v = bf2f(h[(size_t)t * N + n]);
+          if (v > bv) bv = v, bi = n;
+        }
+        float mv = -INFINITY;
+        int mi = INT_MAX;
+        for (int b = 0; b < nb; ++b) {
+          const float v = av[t * 4096 + b];
+          const int i = ai[t * 4096 + b];
+          if (v > mv || (v == mv && i < mi)) mv = v, mi = i;
+        }
+        am_bad += mi != bi;
+      }
+    }
+    fails += bad + am_bad + (bad_bytes != 0);
+    printf("ENGDIR HEAD repack bytes differing: %ld; direct logits == ring (T = 1,2,5,8,9,16): %d / 6 differ; argmax partials wrong: %d\n", bad_bytes, bad, am_bad);
+    ti = 0;
+    for (int T : {1, 8, 16}) printf("ENGDIR HEAD T=%2d ring %8.1f us | direct %8.1f us\n", T, t_ring[ti++], time_us([&] { eng(T, he); }, std::max(5, reps / 3)));
+    cudaFree(wt);
+  }
+  {  // HC
+    bf16* X = dalloc<bf16>((size_t)TT * H4);
+    CK(cudaMemcpy(X, randn_bf((size_t)TT * H4, 1.f, rng).data(), (size_t)TT * H4 * 2, cudaMemcpyHostToDevice));
+    float *pe = dalloc<float>(TT * 4 * NRH), *re = dalloc<float>(TT * 4);
+    bf16 *be = dalloc<bf16>(TT * H), *ie = dalloc<bf16>(TT * 8);
+    float *pd = dalloc<float>(TT * 4 * NRH), *rd = dalloc<float>(TT * 4);
+    bf16 *bd = dalloc<bf16>(TT * H), *id_ = dalloc<bf16>(TT * 8);
+    const bf16* down = reinterpret_cast<const bf16*>(w.hcd);
+    const bf16* inject = down + (size_t)LOWRANK * H4;
+    const bf16* up = reinterpret_cast<const bf16*>(w.hcu);
+    auto args = [&](int T, float* part, float* rr, bf16* bi, bf16* inj) {
+      return TcHcP{T, X, w.hcn, 1e-6f, down, inject, up, part, rr, bi, nullptr, inj, nullptr, nullptr};
+    };
+    std::vector<std::vector<uint16_t>> rb(TT + 1), ri(TT + 1);
+    std::vector<std::vector<float>> rp(TT + 1);
+    for (int T : {1, 2, 4, 8, 9, 16}) {
+      TcHcP a = args(T, pe, re, be, ie);
+      tc_hc_down(a, 0);
+      tc_hc_up(a, 0);
+      CK(cudaDeviceSynchronize());
+      rp[T] = dl(pe, (size_t)T * 4 * NRH);
+      rb[T] = dl(reinterpret_cast<uint16_t*>(be), (size_t)T * H);
+      ri[T] = dl(reinterpret_cast<uint16_t*>(ie), (size_t)T * 8);
+    }
+    double t_ring[3];
+    int ti = 0;
+    for (int T : {1, 4, 16}) {
+      TcHcP a = args(T, pe, re, be, ie);
+      t_ring[ti++] = time_us([&] { tc_hc_down(a, 0); tc_hc_up(a, 0); }, reps);
+    }
+    tc_repack(down, LOWRANK, 2 * H4, 0);
+    tc_repack(inject, 4, 2 * H4, 0);
+    tc_repack(up, H4, 2 * LOWRANK, 0);
+    const long bad_bytes = std::max(0L, tc_repack_verify(down)) + std::max(0L, tc_repack_verify(inject)) + std::max(0L, tc_repack_verify(up));
+    int bad = 0;
+    for (int T : {1, 2, 4, 8, 9, 16}) {
+      TcHcP a = args(T, pd, rd, bd, id_);
+      tc_hc_down(a, 0);
+      tc_hc_up(a, 0);
+      CK(cudaDeviceSynchronize());
+      auto p2 = dl(pd, (size_t)T * 4 * NRH);
+      auto b2 = dl(reinterpret_cast<uint16_t*>(bd), (size_t)T * H);
+      auto i2 = dl(reinterpret_cast<uint16_t*>(id_), (size_t)T * 8);
+      bad += memcmp(p2.data(), rp[T].data(), p2.size() * 4) || memcmp(b2.data(), rb[T].data(), b2.size() * 2) || memcmp(i2.data(), ri[T].data(), i2.size() * 2);
+    }
+    fails += bad + (bad_bytes != 0);
+    printf("ENGDIR HC repack bytes differing: %ld; direct == ring (part, bi, inj; T = 1,2,4,8,9,16): %d / 6 differ\n", bad_bytes, bad);
+    ti = 0;
+    for (int T : {1, 4, 16}) {
+      TcHcP a = args(T, pd, rd, bd, id_);
+      printf("ENGDIR HC pair T=%2d ring %6.1f us | direct %6.1f us\n", T, t_ring[ti++], time_us([&] { tc_hc_down(a, 0); tc_hc_up(a, 0); }, reps));
+    }
+  }
+  printf("ENGDIR RESULT: %d failures\n", fails);
+}
+
+
 // ================================================================================================ TC1: streaming probe (row segment length)
 // One warp streams 16-row tiles of a [R][RB] matrix through a cp.async ring, SEG bytes per row per group (16 rows x SEG per stage), NST stages;
 // no MMA. Measures the DRAM rate of the checkpoint-layout access pattern as a function of SEG (128 = the TC1 kernels, 512 / 2048 closer to the
@@ -2436,6 +2876,14 @@ int main(int argc, char** argv) {
   if (has("head")) run_head(std::max(5, reps / 3));
   if (has("prow")) run_probe_rows();
   if (has("seg")) run_seg(reps);
+  if (has("engdir")) {
+    tc_rows_warm();
+    run_dir(w, reps);
+  }
+  if (has("eng16")) {
+    tc_rows_warm();
+    run_eng16(w, reps);
+  }
   if (has("eng")) {
     tc_rows_warm();
     run_eng(w, reps);

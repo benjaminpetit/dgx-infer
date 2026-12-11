@@ -38,6 +38,7 @@ for S in "$@"; do
     agent4)    $RUN -c "PYTHONPATH=/bench python3 -u /repo/tools/q4m_cuda/qb_agent4.py /out/agent4.json --url $BASE --repo /repo --reps ${AREPS:-3} --salt ${SALT:-qb}" > $O/${LABEL}_agent4.log 2>&1 ;;
     coderate)  $RUN -c "PYTHONPATH=/bench python3 -u /repo/tools/q4m_cuda/tc1_coderate.py /out/coderate.json --url $BASE --n ${CN:-16}" > $O/${LABEL}_coderate.log 2>&1 ;;
     quality)   $RUN -c "python3 -u gate_quality.py /out/quality.json --url $BASE" > $O/${LABEL}_quality.log 2>&1 ;;
+    quick3)    for i in 1 2 3; do $RUN -c "python3 -u bench_quick.py /out/quick_$i.json --url $BASE" > $O/${LABEL}_quick$i.log 2>&1; done ;;  # TC2: three runs in one window
     quick)     $RUN -c "python3 -u bench_quick.py /out/quick.json --url $BASE" > $O/${LABEL}_quick.log 2>&1 ;;
     agent)     $RUN -c "PYTHONPATH=/bench python3 -u /repo/tools/q4m_cuda/q4m_agent_long.py /out/agent.json --url $BASE --repo /repo --reps ${AREPS:-2} --salt ${SALT:-p2}" > $O/${LABEL}_agent.log 2>&1 ;;
     edit)      python3 tools/q4m_dflash/pld_edit_tasks.py --base $BASE --repo $PWD --out $D/edit_results.json --budget-s ${BUDGET_S:-1500} --only-config ${CONFIGS:-sampled_nothink,sampled_think} > $O/${LABEL}_edit.log 2>&1 ;;

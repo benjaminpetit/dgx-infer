@@ -5,5 +5,5 @@
 cd "$(dirname "$0")/../.."
 export MODEL=${MODEL:-$HOME/models/qwen4-35b-a3b-nvfp4-lil-mtp1207}
 export MAXMIN=${MAXMIN:-40}
-export DOCKER_OPTS="-v $HOME/src/dgx-infer-q4m/goldens:/goldens:ro -e DGXI_TC_ROWS=${TC:-1} ${EXTRA_OPTS:-}"
+export DOCKER_OPTS="-v $HOME/src/dgx-infer-q4m/goldens:/goldens:ro -e DGXI_TC_ROWS=${TC:-1} ${TCR:+-e DGXI_TC_REPACK=$TCR} ${EXTRA_OPTS:-}"
 exec tools/q4m_cuda/run_gpu_conc.sh "tc1_$1" "${@:2}"

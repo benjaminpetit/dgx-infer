@@ -19,7 +19,7 @@ for S in "$@"; do
     seed)    DGXI_SPEC_DRAFTER=mtp DGXI_BATCH_ROWS=${BR:-1} DGXI_PLD_MTP=1 python3 tools/q4m_cuda/br_gates.py seed --dv-order $DVO ;;
     ref)     DGXI_SPEC_DRAFTER=mtp python3 tools/q4m_cuda/br_gates.py ref --arms ${ARMS:-rep,hot,allp} --N ${N:-3000} --n-tok ${NTOK:-12} --dv-order $DVO --out $O/${TAG}_refs.npz ;;
     e2e)     DGXI_SPEC_DRAFTER=mtp DGXI_BATCH_ROWS=${BR:-1} DGXI_PLD_MTP=1 python3 tools/q4m_cuda/br_gates.py e2e --runs ${RUNS:-rep+hot+allp,rep+hot} --refs ${REFS:-$O/refs.npz} --N ${N:-3000} --n-tok ${NTOK:-12} --dv-order $DVO --json $O/${TAG}_e2e.json ;;
-    g3)      DGXI_PLD_MTP=1 DGXI_BATCH_ROWS=1 DGXI_SPEC_DRAFTER=mtp DGXI_DV_ORDER=$DVO python3 tools/q4m_cuda/q4m_spec_gates.py --model /model --golden /goldens/q4m/cutlass_a --out $O/${TAG}_g3.json --mode greedy --max-seq 8192 ;;
+    g3)      DGXI_PLD_MTP=1 DGXI_BATCH_ROWS=${BR:-1} DGXI_SPEC_DRAFTER=mtp DGXI_DV_ORDER=$DVO python3 tools/q4m_cuda/q4m_spec_gates.py --model /model --golden /goldens/q4m/cutlass_a --out $O/${TAG}_g3.json --mode greedy --max-seq 8192 ;;
     pexact)  DGXI_PLD_MTP=1 DGXI_BATCH_ROWS=${BR:-1} python3 tools/q4m_dflash/pld1_gates.py exact --prompts ${PROMPTS:-strata128,bench128,chat1,code2,strata8k,p0,p1,agent,copy_textwrap,copy_heapq,copy_toolparse,copy_sched} --n ${N:-200} --dv 65536,0 --dv-order $DVO --out $O/${TAG}_pexact.json ;;
     bench0)  DGXI_SPEC_DRAFTER=mtp DGXI_PLD_MTP=1 DGXI_BATCH_ROWS=0 python3 tools/q4m_cuda/br_bench.py --dv-order $DVO --json $O/${TAG}_bench0.json ;;
     bench1)  DGXI_SPEC_DRAFTER=mtp DGXI_PLD_MTP=1 DGXI_BATCH_ROWS=1 python3 tools/q4m_cuda/br_bench.py --dv-order $DVO --json $O/${TAG}_bench1.json ;;

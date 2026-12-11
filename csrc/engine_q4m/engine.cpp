@@ -48,33 +48,107 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   // ---- end PLE offload
   cudaStream_t s;
   CUDA_CHECK(cudaStreamCreate(&s));
-  rep_ = load_engine_weights(model_dir, o, w_, s);
+  try {
+    rep_ = load_engine_weights(model_dir, o, w_, s);
+  } catch (...) {
+    cudaStreamDestroy(s);  // review 4 (H8)
+    throw;
+  }
   cudaStreamDestroy(s);
   if (!rep_.ok()) throw std::runtime_error("q4m weight load failed (see load_report)");
+  // review 4 (H8): a throw below skips ~Engine: the process-wide repacked copies and the PLE store are released here (the repack registry would otherwise refuse every later Engine)
+  bool tc_mine = false, ple_mine = false;
+  try {
   dq_init();  // DQ: the drafter's compressed copies (env switches, default off)
   if (tc_rows_on()) {  // TC1: the main model's weights (not the drafters') run on the tensor-core row kernels
+    if (tc_repack_any()) throw std::runtime_error("TC2: a previous Engine of this process still owns repacked weight copies (one Engine per process with DGXI_TC_REPACK)");
+    tc_mine = true;
+    if (tc_repack_on()) {  // TC2: refuse before copying what cannot fit: copies (about 3 GiB dense, 0.4 GiB per MoE layer with =2) + the arena + the 4 GiB reserve of mem_guard
+      size_t need = 3ull << 30;
+      if (tc_repack_experts_on())
+        for (const LayerW& lw : w_.layers)
+          if (lw.loaded && lw.moe.w13.ptr) need += (size_t)NE * 1024 * 1024 + (size_t)NE * 2048 * 256;
+      need += (size_t)cfg.arena_mib << 20;
+      FILE* mf = std::fopen("/proc/meminfo", "r");
+      size_t kb = 0;
+      char ln[256];
+      if (mf) {
+        while (std::fgets(ln, sizeof ln, mf))
+          if (std::sscanf(ln, "MemAvailable: %zu kB", &kb) == 1) break;
+        std::fclose(mf);
+      }
+      if (kb && kb * 1024 < need + (4ull << 30))
+        throw std::runtime_error("TC2: DGXI_TC_REPACK needs about " + std::to_string((need >> 30) + 4) + " GiB (copies + arena + 4 GiB reserve) but only " + std::to_string((kb * 1024) >> 30) +
+                                 " GiB are available");
+    }
     auto lin = [](const Linear& l) { tc_register(l.w.ptr); };
+    // TC2: load-time fragment repack (DGXI_TC_REPACK=1; =2 adds the experts below) of the matrices the direct kernels stream: dense linears, lm_head, PLE key / value (not the router, which
+    // has too few tiles to stream, nor the routed experts)
+    auto rpk = [&](const Linear& l) {
+      if (tc_repack_on() && l.w.ptr && l.N > 0) tc_repack(l.w.ptr, l.N, l.fmt == WFmt::MXFP8 ? l.K : 2 * l.K, 0);
+    };
     for (const LayerW& lw : w_.layers) {
       if (!lw.loaded) continue;
       tc_register(lw.attn_hc.down.w.ptr);
       tc_register(lw.mlp_hc.down.w.ptr);
+      for (const HcW* h : {&lw.attn_hc, &lw.mlp_hc})
+        for (const Linear* l : {&h->down, &h->inject, &h->up}) rpk(*l);
       if (lw.is_attn) {
-        for (const Linear* l : {&lw.qsa.q, &lw.qsa.k, &lw.qsa.v, &lw.qsa.o, &lw.qsa.idx}) lin(*l);
+        for (const Linear* l : {&lw.qsa.q, &lw.qsa.k, &lw.qsa.v, &lw.qsa.o, &lw.qsa.idx}) lin(*l), rpk(*l);
       } else {
-        for (const Linear* l : {&lw.gdn.qkv, &lw.gdn.z, &lw.gdn.out, &lw.gdn.a, &lw.gdn.b}) lin(*l);
+        for (const Linear* l : {&lw.gdn.qkv, &lw.gdn.z, &lw.gdn.out, &lw.gdn.a, &lw.gdn.b}) lin(*l), rpk(*l);
       }
       lin(lw.moe.router);
       lin(lw.moe.shared_gate);
       tc_register(lw.moe.w13.ptr);
+      if (tc_repack_experts_on() && lw.moe.w13.ptr && lw.moe.w2.ptr) {  // TC2: the routed experts' gate / up and down matrices (about 400 MB per layer)
+        tc_repack(lw.moe.w13.ptr, NE * 1024, 1024, 0);
+        tc_repack(lw.moe.w2.ptr, NE * 2048, 256, 0);
+      }
     }
     tc_register(w_.final_hc.down.w.ptr);
+    rpk(w_.final_hc.down);
+    rpk(w_.final_hc.up);
     lin(w_.lm_head);
     lin(w_.ple.key);
     lin(w_.ple.value);
+    rpk(w_.lm_head);
+    rpk(w_.ple.key);
+    rpk(w_.ple.value);
+    if (tc_repack_on()) {
+      long bad = 0;
+      if (const char* e = std::getenv("DGXI_TC_REPACK_CHECK"); e && e[0] == '1') {  // every byte of every copy against the checkpoint (inverse mapping)
+        for (const LayerW& lw : w_.layers) {
+          if (!lw.loaded) continue;
+          for (const Linear* l : {&lw.qsa.q, &lw.qsa.k, &lw.qsa.v, &lw.qsa.o, &lw.qsa.idx, &lw.gdn.qkv, &lw.gdn.z, &lw.gdn.out, &lw.gdn.a, &lw.gdn.b})
+            if (long b = tc_repack_verify(l->w.ptr); b > 0) bad += b;
+        }
+        for (const LayerW& lw : w_.layers) {
+          if (!lw.loaded) continue;
+          for (const HcW* h : {&lw.attn_hc, &lw.mlp_hc})
+            for (const Linear* l : {&h->down, &h->inject, &h->up})
+              if (long b = tc_repack_verify(l->w.ptr); b > 0) bad += b;
+        }
+        for (const Linear* l : {&w_.final_hc.down, &w_.final_hc.up})
+          if (long b = tc_repack_verify(l->w.ptr); b > 0) bad += b;
+        if (tc_repack_experts_on())
+          for (const LayerW& lw : w_.layers) {
+            if (!lw.loaded || !lw.moe.w13.ptr) continue;
+            if (long b = tc_repack_verify(lw.moe.w13.ptr); b > 0) bad += b;
+            if (long b = tc_repack_verify(lw.moe.w2.ptr); b > 0) bad += b;
+          }
+        for (const Linear* l : {&w_.lm_head, &w_.ple.key, &w_.ple.value})
+          if (long b = tc_repack_verify(l->w.ptr); b > 0) bad += b;
+        std::fprintf(stderr, "[tc-rows] repack check: %ld differing bytes\n", bad);
+        if (bad) throw std::runtime_error("tc repack check failed");
+      }
+      std::fprintf(stderr, "[tc-rows] DGXI_TC_REPACK=%d: %.2f GiB repacked weight copies, %.0f ms\n", tc_repack_experts_on() ? 2 : 1, (double)tc_repack_bytes() / (1024.0 * 1024 * 1024), tc_repack_ms());
+    }
     tc_rows_warm();
     std::fprintf(stderr, "[tc-rows] DGXI_TC_ROWS=1: main-model GEMV / HC / MoE on the row-invariant tensor-core kernels\n");
   }
   ple_open_store(model_dir);  // PLE offload: the sidecar's identity is checked against the loaded checkpoint before anything is served
+  ple_mine = true;
   arena_.buf = DeviceBuffer::alloc(cfg.arena_mib << 20);
   kv_fp8_ = cfg.kv_fp8;
   moe_mode_ = cfg.moe_mode;
@@ -109,6 +183,11 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   screen_build();  // SH2: the INT8 screening copy of the lm_head (default on; DGXI_SCREEN_HEAD=0 disables)
   if (cfg.load_vision) vis_ = std::make_unique<VisionTower>(model_dir);  // phase V
   reset();
+  } catch (...) {
+    if (tc_mine) tc_repack_free_all();
+    if (ple_mine) ple_close_store();
+    throw;
+  }
 }
 
 Engine::~Engine() {
@@ -116,6 +195,7 @@ Engine::~Engine() {
   screen_report();  // SH2: the screening head's counters (stderr, only when it was used)
   for (auto& kv : bgraphs_) cudaGraphExecDestroy(kv.second);  // review 3 (q10 H12): the batched verify graphs
   bgraphs_.clear();
+  if (tc_rows_on()) tc_repack_free_all();  // TC2: the repacked weight copies and the registry
   ple_close_store();  // PLE offload: bounded shutdown of the sidecar reader (a stalled disk must not hold docker stop)
 }
 
@@ -557,6 +637,7 @@ void Engine::forward(const std::vector<int64_t>& ids, int start, std::vector<uin
     DeviceBuffer idd = DeviceBuffer::alloc((size_t)T * 8);
     CUDA_CHECK(cudaMemcpy(idd.ptr, ids.data(), (size_t)T * 8, cudaMemcpyHostToDevice));
     embed_streams(w_.embed.as<bf16>(), idd.as<int64_t>(), T, X.as<bf16>());
+    vis_inject(X.as<bf16>(), sp, T, 0);  // review 4 (H12): image rows take the vision features here as in the fast prefill (no-op for text)
     if (tap_) {
       arena_.off = 0;
       bf16* e = A<bf16>((size_t)T * H);

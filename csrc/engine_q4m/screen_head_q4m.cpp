@@ -175,7 +175,7 @@ void Engine::screen_probe(const uint16_t* h, int R, bool sampled, const Sampling
                           std::vector<int32_t>& ncand) {
   if (!scr_) throw std::runtime_error("screen_probe: the screening head is not enabled (refused at load, or DGXI_SCREEN_HEAD=0)");
   spec_alloc();
-  if (R < 1 || R > TMAX) throw std::runtime_error("screen_probe: 1..8 rows");
+  if (R < 1 || R > TMAX) throw std::runtime_error("screen_probe: 1..16 rows");
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   cudaStream_t s = f.s;
@@ -252,7 +252,7 @@ void Engine::screen_probe(const uint16_t* h, int R, bool sampled, const Sampling
 std::map<std::string, double> Engine::screen_bench(const uint16_t* h, int R, int reps) {
   if (!scr_) throw std::runtime_error("screen_bench: the screening head is not enabled (refused at load, or DGXI_SCREEN_HEAD=0)");
   spec_alloc();
-  if (R < 1 || R > TMAX) throw std::runtime_error("screen_bench: 1..8 rows");
+  if (R < 1 || R > TMAX) throw std::runtime_error("screen_bench: 1..16 rows");
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   cudaStream_t s = f.s;

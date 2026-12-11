@@ -141,13 +141,38 @@ __global__ void __launch_bounds__(256) rhc_up_mix_kernel(const RHcArgs a) {
 }
 }  // namespace
 
+namespace {
+// TC2: the CUDA-core kernels take at most 8 rows. Above that (only the drafter's rows of a 16-row batched cycle with DGXI_TC_ROWS=1) the rows run as
+// consecutive launches of <= 8 rows on offset pointers; every row's arithmetic is its own, so a row's result does not depend on the chunking.
+RHcArgs hc_chunk8(const RHcArgs& a, int t0) {
+  RHcArgs c = a;
+  c.T = std::min(8, a.T - t0);
+  c.X += (size_t)t0 * H4;
+  c.part += (size_t)t0 * 4 * (LOWRANK + 4);
+  c.rr += (size_t)t0 * 4;
+  c.bi += (size_t)t0 * H;
+  if (c.bi2) c.bi2 += (size_t)t0 * H;
+  if (c.inj) c.inj += (size_t)t0 * 8;
+  return c;
+}
+}  // namespace
+
 void rhc_down(const RHcArgs& a, cudaStream_t s) {
   if (tc_rows_on() && tc_try_rhc_down(a, s)) return;  // TC1
+  if (a.T > 8) {
+    for (int t0 = 0; t0 < a.T; t0 += 8) rhc_down(hc_chunk8(a, t0), s);
+    return;
+  }
   const int nrows = a.inject ? NR : NLOW;
   launch_pdl(rhc_down_kernel, dim3((nrows + 7) / 8, 4), dim3(256), 0, s, a);
 }
 void rhc_up_mix(const RHcArgs& a, cudaStream_t s) {
   if (tc_rows_on() && tc_try_rhc_up(a, s)) return;  // TC1
-  launch_pdl(rhc_up_mix_kernel, dim3(H / 16), dim3(256), 0, s, a); }
+  if (a.T > 8) {
+    for (int t0 = 0; t0 < a.T; t0 += 8) rhc_up_mix(hc_chunk8(a, t0), s);
+    return;
+  }
+  launch_pdl(rhc_up_mix_kernel, dim3(H / 16), dim3(256), 0, s, a);
+}
 
 }  // namespace q4m

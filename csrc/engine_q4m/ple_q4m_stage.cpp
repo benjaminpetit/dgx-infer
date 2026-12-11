@@ -614,7 +614,7 @@ void Engine::ple_t1_post_launch() {
 void Engine::ple_stage_verify(const int32_t* vtok, int T, const int64_t ctx_in[2]) {
   const auto t0 = clk::now();
   PleW& p = w_.ple;
-  if (T < 1 || T > PleStage::kRowsPerSeq) throw std::runtime_error("ple_stage_verify: T must be 1..8");
+  if (T < 1 || T > PleStage::kRowsPerSeq) throw std::runtime_error("ple_stage_verify: T must be 1..16");
   int64_t ctx[2] = {ctx_in[0], ctx_in[1]};
   int64_t ids[PleStage::kRowsPerSeq * 16];
   dgxi::ngram_q4m::hash_ids(vtok, T, ctx, c_.eos, p.mult.data(), p.sizes.data(), p.offsets.data(), ids);

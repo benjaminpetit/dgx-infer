@@ -69,7 +69,7 @@ def main():
                          br={k: st1[k] - st0[k] for k in st1 if k.startswith("br_") and k not in ("br_on", "br_patterns")})
                 rows.append(r)
                 print(f"{mode:7s} n={n} rep{rep} cyc={len(tb)} ms p50 {r['ms_p50']:.2f} mean {r['ms_mean']:.2f} tok/cyc {r['tok_per_cycle']:.2f} agg {r['agg']:.1f} rows/cyc {r['rows_per_cycle']:.2f} "
-                      f"T2..6 {[int(r['br'].get('br_T%d' % t, 0)) for t in range(2, 7)]} pld_seq {int(r['br'].get('br_pld_seq', 0))} ({time.time() - t0:.0f}s)", flush=True)
+                      f"T2..6 {[int(r['br'].get('br_T%d' % t, 0)) for t in range(2, 7)]} R9+ {sum(int(r['br'].get('br_R%d' % t, 0)) for t in range(9, 17))} pld_seq {int(r['br'].get('br_pld_seq', 0))} ({time.time() - t0:.0f}s)", flush=True)
     st = eng.batch_stats()
     print("batch stats", {k: v for k, v in st.items() if k.startswith("br_") or k in ("graphs", "captured", "warm_ms")}, flush=True)
     if a.json:

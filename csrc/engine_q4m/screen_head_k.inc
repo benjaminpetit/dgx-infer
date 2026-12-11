@@ -334,7 +334,7 @@ __global__ void __launch_bounds__(256) scr_kc3(const ScrArgs a) {
     int tot = 0;
     for (int k = 0; k < SCR_G; ++k) tot += __ldcg(&a.w.cnt[tid * SCR_G + k]);
     const int fl = atomicExch(&a.w.flag[tid], 0);
-    if (a.force) a.w.flag[8 + tid] = fl;  // check mode: the flags of this launch for scr_check (a row skipped there is a flagged one: it takes the fallback)
+    if (a.force) a.w.flag[TMAX + tid] = fl;  // check mode: the flags of this launch for scr_check (a row skipped there is a flagged one: it takes the fallback)
     const bool cap = tot > SCR_CAP;
     if (fl || cap) atomicOr(&s_any, 1);
     atomicAdd(&a.w.stats[SCR_ST_ROWS], 1ull);
@@ -427,7 +427,7 @@ __global__ void __launch_bounds__(256) scr_check_kernel(const ScrArgs a) {
   const int tid = threadIdx.x, b = blockIdx.x, t = blockIdx.y, V = a.V;
   pdl_wait();
   pdl_trigger();
-  if (a.w.flag[8 + t] & 1) {  // flagged non-finite row (check mode: recorded by scr_kc3): counted, not compared
+  if (a.w.flag[TMAX + t] & 1) {  // flagged non-finite row (check mode: recorded by scr_kc3): counted, not compared
     if (tid == 0) atomicAdd(&a.w.stats[SCR_ST_SKIPPED], 1ull);
     return;
   }

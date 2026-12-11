@@ -442,6 +442,25 @@ int rgemv(const RGemvParams& p, cudaStream_t s) {
     int nb;
     if (tc_try_rgemv(p, s, &nb)) return nb;
   }
+  if (p.T > 8) {  // TC2: at most 8 rows per CUDA-core launch (the drafter's rows of a 16-row cycle): consecutive chunks on offset pointers, each row's arithmetic is its own
+    int nb = 0;
+    for (int t0 = 0; t0 < p.T; t0 += 8) {
+      RGemvParams c = p;
+      c.T = std::min(8, p.T - t0);
+      if (c.x) c.x += (size_t)t0 * p.xstride;
+      if (c.xq) c.xq += (size_t)t0 * p.xstride;
+      if (c.z) c.z += (size_t)t0 * p.xstride;
+      for (int i = 0; i < c.nseg; ++i)
+        if (c.seg[i].y) c.seg[i].y += (size_t)t0 * p.seg[i].ystride;
+      if (c.Xres) c.Xres += (size_t)t0 * 8192;
+      if (c.Xout) c.Xout += (size_t)t0 * 8192;
+      if (c.inj) c.inj += (size_t)t0 * 8;
+      if (c.am_val) c.am_val += (size_t)t0 * p.am_stride;
+      if (c.am_idx) c.am_idx += (size_t)t0 * p.am_stride;
+      nb = rgemv(c, s);
+    }
+    return nb;
+  }
   if (p.nseg < 1 || p.nseg > 4) throw std::runtime_error("rgemv: bad segment count");
   if (p.xq && (p.K != 4096 && p.K != 2048)) throw std::runtime_error("rgemv: xq needs K = 2048 or 4096");
   for (int i = 0; i < p.nseg; ++i) {

@@ -69,8 +69,8 @@ __global__ void __launch_bounds__(256) rmoe_topk_kernel(const bf16* rlog_all, in
   __shared__ int sel_i[TOPK];
   __shared__ float sel_v[TOPK];
   __shared__ int s_last;
-  __shared__ int s_ids[64];
-  __shared__ int s_first[64];
+  __shared__ int s_ids[128];  // TC2: up to 16 rows x 8 (the old kernels see T <= 8)
+  __shared__ int s_first[128];
   const int e = threadIdx.x, lane = e & 31, warp = e >> 5, t = blockIdx.x;
   const bf16* rlog = rlog_all + (size_t)t * 264;
   int32_t* ids = ids_all + t * 8;
@@ -169,7 +169,7 @@ __global__ void __launch_bounds__(256) rmoe_topk_kernel(const bf16* rlog_all, in
     for (int k = e; k < n; ++k)
       if (s_ids[k] == ex) {
         m |= 1u << (k >> 3);
-        u_slot[u * 8 + (k >> 3)] = (int8_t)(k & 7);
+        u_slot[u * (T > 8 ? 16 : 8) + (k >> 3)] = (int8_t)(k & 7);
       }
     u_exp[u] = ex;
     u_mask[u] = m;
@@ -810,8 +810,8 @@ void rmoe_warm() {
   warm_dn<6, true>();
   warm_dn<7, true>();
   warm_dn<8, true>();
-  set_smem(rmoe_down_bf_kernel, dnbf_smem(TMAX));
-  for (int T = 1; T <= TMAX; ++T) down_blocks((const void*)rmoe_down_bf_kernel, 256, dnbf_smem(T));
+  set_smem(rmoe_down_bf_kernel, dnbf_smem(8));  // TC2: the CUDA-core kernels stay at 8 rows (the drafters / TC off); TMAX 16 is the TC kernels' budget
+  for (int T = 1; T <= 8; ++T) down_blocks((const void*)rmoe_down_bf_kernel, 256, dnbf_smem(T));
 }
 
 
