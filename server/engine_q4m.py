@@ -31,12 +31,6 @@ Q4M_VOCAB = 248320  # config.json text_config.vocab_size (the tiktoken ranks + 2
 _EXEMPT = contextvars.ContextVar("dgxi_admission_exempt", default=False)
 
 
-def _image_input_on():
-    """review 4 (M1): --image-max-count 0 (vision_q4m.LIMITS.max_count, set by the launcher) leaves the 0.83 GiB vision tower unloaded."""
-    from server import vision_q4m
-    return int(vision_q4m.LIMITS.max_count) != 0
-
-
 class Admission:
     """review fixes (M2): admission control in front of the expensive CPU work of a request (chat template + tokenisation of up to a 32 MiB body).
     * at most `concurrency` tokenisations run at a time (the rest wait for a slot; the shared thread pool and the event loop stay free for /health
@@ -56,11 +50,6 @@ class Admission:
         self.inflight = 0  # tokenisations running or waiting for a slot (event-loop thread only)
         self.reading = 0   # review 3 (q10 M7): request bodies being received (up to --max-body-mib each sit in memory until parsed)
         self.refused = 0
-        # review 4 (H19): count_tokens (exempt) bodies and tokenisations are counted apart: they cannot push reading + inflight over max_queue and
-        # refuse inference, and their own number is bounded
-        self.xreading = 0
-        self.xinflight = 0
-        self.xmax = max(8, 4 * self.concurrency)
         self._sem = None
 
     @contextlib.contextmanager
@@ -75,9 +64,6 @@ class Admission:
     def check(self):
         """Raises ServerBusy when the queue (engine depth + tokenisations in flight + bodies being received) is at max_queue. Not inside exempt() (count_tokens)."""
         if _EXEMPT.get():
-            if self.xreading + self.xinflight >= self.xmax:
-                self.refused += 1
-                raise ServerBusy(f"{self.xreading + self.xinflight} token counts are being received or prepared (max {self.xmax})")
             return
         if self.host.depth() + self.inflight + self.reading >= self.host.cfg.max_queue:
             self.refused += 1
@@ -88,25 +74,24 @@ class Admission:
         self.check()
         if self._sem is None:
             self._sem = asyncio.Semaphore(self.concurrency)
-        ctr = "xinflight" if _EXEMPT.get() else "inflight"
-        setattr(self, ctr, getattr(self, ctr) + 1)
+        self.inflight += 1
         try:
             await self._sem.acquire()
         except BaseException:
-            setattr(self, ctr, getattr(self, ctr) - 1)
+            self.inflight -= 1
             raise
         try:
             fut = asyncio.ensure_future(asyncio.to_thread(fn, *args, **kw))
         except BaseException:
             self._sem.release()
-            setattr(self, ctr, getattr(self, ctr) - 1)
+            self.inflight -= 1
             raise
 
         def _release(f):
             # review 3 (q10 M7): the slot and the in-flight count are released when the WORK ends, not when the awaiting request is cancelled (the thread keeps
             # running after a client disconnect: releasing earlier let more than `concurrency` tokenisations run, and hid them from check())
             self._sem.release()
-            setattr(self, ctr, getattr(self, ctr) - 1)
+            self.inflight -= 1
             if not f.cancelled():
                 f.exception()  # retrieved: no "exception was never retrieved" noise for an abandoned request
 
@@ -202,7 +187,7 @@ class Q4mEngineHost(EngineHost):
     def ready(self):
         if self._ready:
             self._check_fatal()
-        return self._ready and self._fatal is None
+        return self._ready
 
     @ready.setter
     def ready(self, v):
@@ -227,21 +212,17 @@ class Q4mEngineHost(EngineHost):
             self._fatal = msg
             self.error = f"fatal engine error: {msg}"  # review 3 (q10 M6): the message is set BEFORE the readiness flag drops, so /health never shows "loading"
             self._ready = False
-            stopping = self._stop.is_set()  # review 4 (H17): a host that is shutting down starts no exit timer
         log.critical("FATAL: %s. /health is unhealthy now; every request fails; the process exits in %s s so that the container restarts "
                      "(DGXI_FATAL_EXIT_S)", msg, os.environ.get("DGXI_FATAL_EXIT_S", "10"))
         try:
             delay = float(os.environ.get("DGXI_FATAL_EXIT_S", "10"))
         except ValueError:
             delay = 10.0
-        if delay >= 0 and delay < 1e9 and not stopping:  # review 2 (M6): inf / nan mean "never", not an OverflowError
-            with self._fatal_lock:
-                if self._stop.is_set():
-                    return
-                t = threading.Timer(delay, self._exit_now)
-                t.daemon = True
-                self._exit_timer = t
-                t.start()
+        if delay >= 0 and delay < 1e9:  # review 2 (M6): inf / nan mean "never", not an OverflowError
+            t = threading.Timer(delay, self._exit_now)
+            t.daemon = True
+            self._exit_timer = t
+            t.start()
 
     @staticmethod
     def _exit_now():
@@ -262,10 +243,9 @@ class Q4mEngineHost(EngineHost):
         th = self._watch_th
         if th is not None and th is not threading.current_thread():
             th.join(5)
-        with self._fatal_lock:  # review 4 (H17): _stop is set above, so _latch starts no new timer after this
-            t = self._exit_timer
-            if t is not None:
-                t.cancel()
+        t = self._exit_timer
+        if t is not None and self._fatal is None:
+            t.cancel()
         super().shutdown()
 
     def start(self, prompt, max_new, stop_ids, sampling, snap_at=(), logprobs=None, images=None):
@@ -296,7 +276,7 @@ class Q4mEngineHost(EngineHost):
                 opts["kv_fmt"] = int(self.cfg.kv_fmt)
             opts.update(ngram_engine_opts(self.cfg))  # PLE table placement; nothing is added for the default (resident)
             # the load thread starts before q4m_front_end_hooks sets host.vision, so the checkpoint decides: image input needs its preprocessor_config.json
-            if os.path.isfile(os.path.join(str(self.cfg.model), "preprocessor_config.json")) and _image_input_on():  # review 4 (M1)
+            if os.path.isfile(os.path.join(str(self.cfg.model), "preprocessor_config.json")) and int(getattr(self.cfg, "image_max_count", 16) or 0) != 0:
                 opts["vision"] = 1  # phase V: the vision tower (0.83 GiB); --opts '{"vision":0}' leaves it out (image requests then get a 400)
             # speed hunt: the frequency-ordered draft vocabulary (tools/q4m_cuda/q4m_draft_order.py); --opts '{"draft_order":""}' = id order
             dvo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "draft_order_q4m.bin")
@@ -350,7 +330,7 @@ class Q4mEngineHost(EngineHost):
                              self.cfg.ngram_table, mi.get("ple_resident_bytes", 0) / 2**30, mi.get("ple_host_bytes", 0) / 2**20,
                              mi.get("ple_pinned_bytes", 0) / 2**20)
             with self._lock:
-                if self._stop.is_set() or self._fatal is not None:  # review 4 (H17): a latch during warm-up stays unready
+                if self._stop.is_set():
                     return
                 self.ready = True
             log.info("ready (%.0f s)", time.time() - self.t0)

@@ -220,7 +220,7 @@ class Engine {
                         std::vector<int32_t>& argmax, int& committed, std::vector<uint16_t>& x4);
   // Drafter step seam: MTP rows on (ids, X4 rows) at MTP position pos0 through the fast kernels; returns the sample hidden rows [T][H], states [T][4H].
   void spec_test_mtp(const std::vector<int32_t>& ids, const std::vector<uint16_t>& X4, int pos0, std::vector<uint16_t>& sample, std::vector<uint16_t>& X2);
-  // Sampler (Phase 6d port): parameters + counts + prompt bitmap; one token from a logits row (the non-speculative sampled step: the same sampler and the
+  // Sampler: parameters + counts + prompt bitmap; one token from a logits row (the non-speculative sampled step: the same sampler and the
   // same Philox index as the verify rows, pos = the position of the token that was just consumed); counts of the generated tokens.
   void samp_setup(const SamplingParams& sp, const std::vector<int64_t>& prompt);
   int32_t samp_token(const std::vector<uint16_t>& logits, int pos);

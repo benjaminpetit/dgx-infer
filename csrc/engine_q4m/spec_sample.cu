@@ -167,12 +167,12 @@ __global__ void __launch_bounds__(1024) sample_rows_kernel(const SampArgs a) {
   __shared__ unsigned long long mass_s;
   __shared__ float sred[32];
   __shared__ float cs[1024], cumF[1025], cumR[1025];
-  __shared__ int dtok[TMAX], own_a, last_pos;  // review 4 (H6): the fallback kernel also takes T = 9..16
+  __shared__ int dtok[8], own_a, last_pos;
   const int tid = threadIdx.x, t = blockIdx.x, V = a.V, T = a.T;
   const bf16* row = a.logits + (size_t)t * V;
   float* l = a.scr + (size_t)t * V;
   const SampDev sp = *a.sp;
-  if (tid < TMAX) dtok[tid] = (a.vtok && tid < T) ? a.vtok[tid] : -1;
+  if (tid < 8) dtok[tid] = (a.vtok && tid < T) ? a.vtok[tid] : -1;
   __syncthreads();
   const int pos = a.pos_fixed >= 0 ? a.pos_fixed : static_cast<const SpecDev*>(a.dev_ctr)->pos;
   // 1. penalties (counts of the generated tokens + the drafts before this row), temperature

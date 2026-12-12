@@ -151,28 +151,18 @@ def _container(raw, typ):
         return None
 
 
-def _int_of(raw):
-    """-> (ok, int). review 4 (H18): int() refuses more than sys.get_int_max_str_digits() digits with a ValueError: not an integer then."""
-    if not _INT.fullmatch(raw):
-        return False, None
-    try:
-        return True, int(raw)
-    except ValueError:
-        return False, None
-
-
 def _convert(raw, kind):
     """-> (ok, value)."""
     if kind == "null":
         return (True, None) if raw.strip().lower() == "null" else (False, None)
     if kind == "integer":
-        return _int_of(raw)
+        return (True, int(raw)) if _INT.fullmatch(raw) else (False, None)
     if kind == "number":
         ok, v = _loads(raw)
         if ok and isinstance(v, (int, float)) and not isinstance(v, bool):
             return True, v
         if _INT.fullmatch(raw):
-            return _int_of(raw)
+            return True, int(raw)
         s = raw.strip()
         if "_" not in s:
             try:

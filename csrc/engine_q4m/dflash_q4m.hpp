@@ -1,6 +1,5 @@
 #pragma once
-// S2 (docs/qwen4_dflash_plan.md): DFlash2 block drafter kernels (BF16 activations; weights BF16 or W8A16 FP8). New code, duplicated and specialised; nothing of the existing engine is shared except
-// the helpers it includes. Dimensions are those of the checkpoint RadixArk/Qwen4-35B-A3B-Dflash2 (hidden 2048, 5 layers, 16 / 2 heads of 128, MLP 6144,
+// S2 (docs/qwen4_dflash_plan.md): DFlash2 block drafter kernels (BF16 activations; weights BF16 or W8A16 FP8). New code, specialised for this model. Dimensions are those of the checkpoint RadixArk/Qwen4-35B-A3B-Dflash2 (hidden 2048, 5 layers, 16 / 2 heads of 128, MLP 6144,
 // 5 taps, selector rank 256 / top-16). Every launcher is allocation free and host-sync free (CUDA-graph capturable); positions are read from the device
 // (SpecDev.pos) so that one graph serves every cycle.
 #include <cuda_bf16.h>

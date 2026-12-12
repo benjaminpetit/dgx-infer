@@ -154,7 +154,7 @@ async def chat_completions(request):
         body = await _json_body(request)
         _common_checks(body)
         tspec = openai_tool_spec(body)
-        vis = getattr(app.host, "vision", None)  # qwen4_moe image input (server/vision_api_q4m.py); the other model's host has none
+        vis = getattr(app.host, "vision", None)  # qwen4_moe image input (server/vision_api_q4m.py); a host without it has none
         job = None
         if vis is None:
             messages = openai_messages(body.get("messages"))

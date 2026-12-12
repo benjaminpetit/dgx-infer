@@ -38,11 +38,6 @@ async def run_cpu(host, fn, *args, **kw):
     return await adm.run(fn, *args, **kw)
 
 
-class RequestTimeout(BadRequest):
-    """review 4 (H19): the request body stalled (no data for DGXI_BODY_IDLE_S seconds): HTTP 408."""
-    status = 408
-
-
 class PayloadTooLarge(BadRequest):
     """H1/C8: the request body is over the cap (HTTP 413)."""
     status = 413
@@ -479,19 +474,12 @@ def check_prompt(cfg, P, api="openai"):
                          code="context_length_exceeded")
 
 
-def check_max_tokens(max_tokens, param="max_tokens"):
-    """review 4 (M4 / L8): the type check of the token limit, cheap enough to run before the prompt is built; `param` names the request field."""
-    if max_tokens is None:
-        return
-    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
-        raise BadRequest(f"{param} must be a positive integer", param=param)
-
-
-def max_new_of(cfg, P, max_tokens, param="max_tokens"):
+def max_new_of(cfg, P, max_tokens):
     room = cfg.max_seq - P + 1
-    check_max_tokens(max_tokens, param)
     if max_tokens is None:
         return room
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
+        raise BadRequest("max_tokens must be a positive integer", param="max_tokens")
     return min(max_tokens, room)
 
 

@@ -62,7 +62,7 @@ Source copies (from the image, for reading only) are saved under `third_party/re
 * Target KV of rejected rows: overwritten later (positions come from the committed position). GDN state: ping-pong parity + replay. PLE history, conv states: commit kernel. Nothing new.
 * T <= 8 rows per launch (32-bit union bitmap, `TMAX 8`). k = 1..7 fits solo.
 
-### 2.2 What is new (owner rule: new code is duplicated and specialised; the existing engine is not refactored)
+### 2.2 What is new
 
 | piece | where | notes |
 |---|---|---|

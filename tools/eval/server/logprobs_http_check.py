@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """7.4.5 sampled logprobs path against a running server (no engine load, so no downtime).
 
-  tools/eval/layer_diff/run.sh pycpu tools/eval/server/logprobs_http_check.py --base http://127.0.0.1:8000
+  tools/server/run_cpu.sh tools/eval/server/logprobs_http_check.py --base http://127.0.0.1:8000
 
 H1: the same seed twice gives the same text (T 1.0, top_k 20, top_p 0.95, logprobs on = host sampler).
 H2: first-token distribution of `--draws` seeded single-token draws on a flat prompt ("name a random animal") against
@@ -15,11 +15,41 @@ import sys
 import time
 import urllib.request
 
-sys.path.insert(0, __file__.rsplit("/", 1)[0])
-from logprobs_check import chi2_sf  # noqa: E402
+
+def chi2_sf(x, k):
+    """Upper tail of chi-square(k) at x: the regularised upper incomplete gamma Q(k/2, x/2) (series / continued fraction)."""
+    a, x = k / 2.0, x / 2.0
+    if x <= 0:
+        return 1.0
+    lg = a * math.log(x) - x - math.lgamma(a)
+    if x < a + 1:  # P by series
+        s = t = 1.0 / a
+        n = a
+        for _ in range(1000):
+            n += 1
+            t *= x / n
+            s += t
+            if abs(t) < abs(s) * 1e-15:
+                break
+        return max(0.0, 1.0 - s * math.exp(lg))
+    b, c, d = x + 1 - a, 1e300, 1 / (x + 1 - a)  # Q by Lentz continued fraction
+    h = d
+    for i in range(1, 1000):
+        an = -i * (i - a)
+        b += 2
+        d = an * d + b
+        d = 1e-300 if abs(d) < 1e-300 else d
+        c = b + an / c
+        c = 1e-300 if abs(c) < 1e-300 else c
+        d = 1 / d
+        h *= d * c
+        if abs(d * c - 1) < 1e-15:
+            break
+    return math.exp(lg) * h
+
 
 PROMPT = ("<|im_start|>user\nName a random animal. Reply with one word only.<|im_end|>\n"
-          "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+          "<|im_start|>assistant\n<think></think>")
 SP = {"temperature": 1.0, "top_k": 20, "top_p": 0.95}
 
 

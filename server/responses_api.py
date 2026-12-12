@@ -11,7 +11,7 @@ import time
 
 from starlette.responses import JSONResponse
 
-from server.convert import (BadRequest, ServerBusy, build_prompt, check_max_tokens, check_prompt, max_new_of, resolve_sampling, run_cpu, stop_ids_of,
+from server.convert import (BadRequest, ServerBusy, build_prompt, check_prompt, max_new_of, resolve_sampling, run_cpu, stop_ids_of,
                             template_kwargs, thinking_kwargs)
 from server.engine import NotReady, Overloaded
 from server.gen import Gen, GenStreamingResponse
@@ -77,13 +77,11 @@ def responses_messages(body):
 
 
 def _check(body):
-    if body.get("stream") is not None and not isinstance(body["stream"], bool):  # review 4 (L10)
-        raise BadRequest("stream must be a boolean", param="stream")
     for k in ("tools", "previous_response_id", "conversation", "prompt"):
         if body.get(k):
             raise BadRequest(f"{k} is not supported by this server's /v1/responses subset", param=k)
-    txt = body["text"] if body.get("text") is not None else {}  # review 4 (L10): [] / 0 / "" are not objects
-    if not isinstance(txt, dict) or not isinstance(txt["format"] if txt.get("format") is not None else {}, dict):
+    txt = body.get("text") or {}
+    if not isinstance(txt, dict) or not isinstance(txt.get("format") or {}, dict):
         raise BadRequest("text and text.format must be objects", param="text")
     fmt = (txt.get("format") or {}).get("type")
     if fmt not in (None, "text"):
@@ -105,23 +103,17 @@ async def responses(request):
         else:
             messages, job = vis.responses_messages(body)
         kw = thinking_kwargs(cfg.default_thinking)
-        reasoning = body["reasoning"] if body.get("reasoning") is not None else {}  # review 4 (L10)
+        reasoning = body.get("reasoning") or {}
         if not isinstance(reasoning, dict):
             raise BadRequest("reasoning must be an object", param="reasoning")
         effort = reasoning.get("effort")
-        ctk = template_kwargs(body.get("chat_template_kwargs"))
         if effort == "none":
             kw["enable_thinking"] = False
         elif effort and tmpl.supports_reasoning_effort:
             if not isinstance(effort, str):
                 raise BadRequest("reasoning.effort must be a string", param="reasoning")
-            if "enable_thinking" not in ctk:
-                kw.pop("enable_thinking", None)  # review 4 (M2): the request's effort replaces the server default
             kw["reasoning_effort"] = effort
-        kw.update(ctk)
-        check_max_tokens(body.get("max_output_tokens"), "max_output_tokens")  # review 4 (M4): validation before the prompt build
-        sampling, _ = resolve_sampling(cfg, {k: body[k] for k in ("temperature", "top_p", "seed") if k in body})
-        stop_ids = stop_ids_of(cfg, [])
+        kw.update(template_kwargs(body.get("chat_template_kwargs")))
         try:  # H1/C8: off the event loop
             _, ids, start_reasoning = await run_cpu(app.host, build_prompt if job is None else job.build_prompt, tmpl, messages, **kw)
         except BadRequest:  # admission refused (qwen4_moe ServerBusy) or a q4m image error (its own 400): not a template error
@@ -130,7 +122,9 @@ async def responses(request):
             raise BadRequest(f"chat template: {ex}")
         P = len(ids)
         check_prompt(cfg, P)
-        max_new = max_new_of(cfg, P, body.get("max_output_tokens"), "max_output_tokens")
+        max_new = max_new_of(cfg, P, body.get("max_output_tokens"))
+        sampling, _ = resolve_sampling(cfg, {k: body[k] for k in ("temperature", "top_p", "seed") if k in body})
+        stop_ids = stop_ids_of(cfg, [])
     except BadRequest as ex:
         return oai_error(ex.status, str(ex), code=ex.code, param=ex.param)
     g = Gen(app.host, app.tok, ids, max_new, stop_ids, [], sampling, start_reasoning, api="responses")

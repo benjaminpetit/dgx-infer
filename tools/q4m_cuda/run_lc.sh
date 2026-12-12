@@ -16,7 +16,7 @@ log() { echo "$(date -Is) $*" >> "$ST"; }
 avail() { awk "/MemAvailable/ {print int(\$2/1048576)}" /proc/meminfo; }
 if docker ps --format "{{.Names}}" | grep -qx dgxi; then
   log "[$LABEL] dgxi is up: compose down (owner instruction: stays down)"
-  (cd "$HOME/src/dgx-infer" && docker compose -f docker/compose.yml down) >> "$ST" 2>&1
+  (cd "$HOME/src/dgx-infer" && docker compose -f docker/compose.q4m.yml down) >> "$ST" 2>&1
 fi
 if [ "$(avail)" -lt "${LC_MIN_AVAIL_GB:-60}" ]; then log "[$LABEL] REFUSED: MemAvailable $(avail) GiB < ${LC_MIN_AVAIL_GB:-60}"; exit 4; fi
 log "[$LABEL] GPU window begin: $* (MemAvailable $(avail) GiB)"

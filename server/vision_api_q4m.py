@@ -1,5 +1,5 @@
 """Image content in the three front ends of qwen4_moe (docs/qwen4_vision_plan.md). `host.vision` is a VisionFront, attached by
-server/engine_q4m.py:q4m_front_end_hooks; the other model's host has no such attribute and its request handling is untouched.
+server/engine_q4m.py:q4m_front_end_hooks; a host without that attribute refuses image parts.
 
 The shared handlers call, when `host.vision` exists:
     messages, job = vision.openai_messages(body)              chat completions   (job is None when the request has no image: messages are then

@@ -1,7 +1,7 @@
 """Image input of qwen4_moe through the three front ends, against the FakeEngine (server/vision_api_q4m.py, the q4m hooks of the shared handlers):
 parsing of the content parts, the token expansion and offsets, the hand-off to the engine (images=[(offset, grid_h, grid_w, key, pixels)]), limits and
-400s, text requests unchanged, and the other model's behaviour unchanged. CPU only; the decode / preprocess code is the real one (torch, torchvision, PIL).
-Run: MODEL=<qwen4 dir> tools/eval/layer_diff/run.sh pycpu -m pytest -q tests/server/test_q4m_vision_api.py"""
+400s, text requests unchanged, and hosts without vision unchanged. CPU only; the decode / preprocess code is the real one (torch, torchvision, PIL).
+Run: MODEL=<qwen4 dir> tools/server/run_cpu.sh -m pytest -q tests/server/test_q4m_vision_api.py"""
 import base64
 import io
 import os
@@ -456,9 +456,9 @@ def test_responses_400s(client):
         assert why in j["error"]["message"] and j["error"]["type"] == "invalid_request_error", (why, j)
 
 
-# ---- the other model, and the hand-off contract
+# ---- hosts without vision, and the hand-off contract
 def test_a_host_without_the_q4m_hooks_refuses_images_as_before(q4m_dir, q4_tok, q4_tpl):
-    """The other model's host (and the plain FakeHost of the older tests) has no `vision` attribute: an image part is the 400 it always was."""
+    """A plain FakeHost has no `vision` attribute: an image part is the 400 it always was."""
     cfg = parse_args(["--model", q4m_dir, "--fake", "--max-seq", "4096"])
     host = FakeHost(cfg, q4_tpl, Q4mFakeEngine([1, 2, 3]))
     assert not hasattr(host, "vision") and not hasattr(host, "admission")

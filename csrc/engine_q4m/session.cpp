@@ -40,7 +40,6 @@ int32_t argmax_of(const std::vector<float>& v) {
 struct HostSampler {
   Engine::SamplingParams sp;
   int V;
-  int vvalid;  // review 4 (H10): ids >= vvalid (untrained padding of the model vocabulary) are never drawn, as on the device sampler
   bool pen, sampled;
   std::mt19937_64 rng;
   std::vector<int> cnt;
@@ -55,8 +54,8 @@ struct HostSampler {
     if (!std::isfinite(sp.presence_penalty) || !std::isfinite(sp.frequency_penalty)) throw std::runtime_error("sampling: penalties must be finite");
     return sp;
   }
-  HostSampler(const Engine::SamplingParams& p0, const std::vector<int32_t>& prompt, int v, int valid)
-      : sp(checked(p0)), V(v), vvalid(std::min(valid, v)), pen(sp.repetition_penalty != 1.f || sp.presence_penalty != 0.f || sp.frequency_penalty != 0.f), sampled(sp.temperature > 0), rng(sp.seed) {
+  HostSampler(const Engine::SamplingParams& p0, const std::vector<int32_t>& prompt, int v)
+      : sp(checked(p0)), V(v), pen(sp.repetition_penalty != 1.f || sp.presence_penalty != 0.f || sp.frequency_penalty != 0.f), sampled(sp.temperature > 0), rng(sp.seed) {
     if (pen) {
       cnt.assign(V, 0);
       seen.assign(V, 0);
@@ -79,9 +78,9 @@ struct HostSampler {
         if (cnt[i] > 0) l[i] -= sp.frequency_penalty * (float)cnt[i] + sp.presence_penalty;
       }
     if (!sampled) return argmax_of(l);
-    const float mx = *std::max_element(l.begin(), l.begin() + vvalid);
+    const float mx = *std::max_element(l.begin(), l.end());
     std::vector<double> p(V);
-    for (int i = 0; i < V; ++i) p[i] = i < vvalid ? std::exp(((double)l[i] - mx) / sp.temperature) : 0.0;
+    for (int i = 0; i < V; ++i) p[i] = std::exp(((double)l[i] - mx) / sp.temperature);
     std::vector<int32_t> idx;
     idx.reserve(V);
     for (int i = 0; i < V; ++i) {
@@ -893,7 +892,7 @@ void Runner::run_logprobs(Session& s, SessStats& cs) {
   const int V = VOCAB;
   const int N = std::min(std::max(r.logprobs, 0), V);
   const int n_eff = r.max_new;
-  HostSampler hs(r.sp, r.prompt, V, e_.vocab_valid());
+  HostSampler hs(r.sp, r.prompt, V);
   const auto is_stop = [&](int32_t t) { return std::find(r.stop.begin(), r.stop.end(), t) != r.stop.end(); };
   std::vector<int64_t> prompt(r.prompt.begin(), r.prompt.end());
   const auto tb = clk::now();

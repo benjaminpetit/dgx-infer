@@ -1,8 +1,6 @@
 .git
 build
 goldens
-third_party/ref
-tools/bench/*.json
 __pycache__/
 *.pyc
 .pytest_cache/

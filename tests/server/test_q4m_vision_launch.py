@@ -1,5 +1,4 @@
-"""Image flags of the qwen4_moe launcher (server/launch_q4m.py): parsed out of argv for a qwen4_moe model only, defaults, validation, and the other model's
-argument handling unchanged. No GPU, no engine: server.__main__.main is replaced by a recorder."""
+"""Image flags of the qwen4_moe launcher (server/launch_q4m.py): parsed out of argv, defaults, validation. No GPU, no engine: server.__main__.main is replaced by a recorder."""
 import json
 import sys
 
@@ -80,10 +79,7 @@ def test_invalid_values_and_config_errors(monkeypatch, tmp_path):
     assert run(monkeypatch, ["--model", no_cfg])[:2] == ["--model", no_cfg]
 
 
-def test_other_model_arguments_are_untouched(monkeypatch, tmp_path):
-    e = mkmodel(tmp_path, "qwen4_exp", "e")
-    out = run(monkeypatch, ["--model", e, "--port", "9000"])
-    assert out == ["--model", e, "--port", "9000"]                       # no --kv-fmt added, nothing parsed
-    assert vision_q4m.LIMITS.max_count == 16
-    with pytest.raises(SystemExit):                                       # the shared parser rejects an image flag for the other model, as any unknown flag
-        parse_args(["--model", e, "--image-fetch"])
+def test_image_flags_are_not_known_to_the_shared_parser(monkeypatch, tmp_path):
+    q = mkmodel(tmp_path, "qwen4_moe", "q", GOOD)
+    with pytest.raises(SystemExit):                                       # the shared parser rejects an image flag, as any unknown flag
+        parse_args(["--model", q, "--image-fetch"])

@@ -11,7 +11,7 @@ shift
 log() { echo "$(date -Is) $*" >> "$ST"; }
 if docker ps --format '{{.Names}}' | grep -qx dgxi; then
   log "[$LABEL] dgxi is up: compose down (owner instruction: stays down)"
-  (cd "$HOME/src/dgx-infer" && docker compose -f docker/compose.yml down) >> "$ST" 2>&1
+  (cd "$HOME/src/dgx-infer" && docker compose -f docker/compose.q4m.yml down) >> "$ST" 2>&1
 fi
 log "[$LABEL] waiting for /tmp/q4m-gpu.lock"
 exec 9>/tmp/q4m-gpu.lock

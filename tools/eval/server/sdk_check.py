@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """G1.3: the official openai and anthropic SDKs against a running server (stream + non-stream, reasoning, thinking blocks).
 
-  tools/eval/layer_diff/run.sh pycpu tools/eval/server/sdk_check.py --base http://127.0.0.1:8000
+  tools/server/run_cpu.sh tools/eval/server/sdk_check.py --base http://127.0.0.1:8000
 """
 import argparse
 import sys

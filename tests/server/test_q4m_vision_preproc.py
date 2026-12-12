@@ -1,6 +1,6 @@
 """Image input of qwen4_moe, preprocessing (server/vision_q4m.py): decode like vLLM's media loader, preprocess like the checkpoint's Qwen2VLImageProcessor.
 The bit-exact comparison with the reference processor is tools/q4m_vision/preproc_gate.py (needs the reference image); these tests pin the behaviour
-on CPU with an independent re-computation of the layout. Run: tools/eval/layer_diff/run.sh pycpu -m pytest -q tests/server/test_q4m_vision_preproc.py"""
+on CPU with an independent re-computation of the layout. Run: tools/server/run_cpu.sh -m pytest -q tests/server/test_q4m_vision_preproc.py"""
 import io
 import json
 import os

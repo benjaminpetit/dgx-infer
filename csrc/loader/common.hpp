@@ -35,7 +35,7 @@ struct EventPair {
   EventPair& operator=(const EventPair&) = delete;
 };
 
-// Phase 8.0 memory audit (csrc/loader/devmem.cpp): every DeviceBuffer allocation is recorded with the calling thread's
+// Memory audit (csrc/loader/devmem.cpp): every DeviceBuffer allocation is recorded with the calling thread's
 // current tag (set by a DevMemTag scope; "other" outside any scope). Bookkeeping only: no allocation behaviour changes.
 void devmem_note(void* p, size_t n, bool alloc, bool host = false);
 struct DevMemTag {  // RAII: allocations made by this thread inside the scope carry `tag` (a string literal)

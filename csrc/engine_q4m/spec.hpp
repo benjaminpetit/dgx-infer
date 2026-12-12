@@ -49,7 +49,6 @@ struct RGemvParams {
   float* am_val = nullptr;
   int* am_idx = nullptr;
   int am_stride = 4096;
-  int occ_cap = 0;  // review 4 (C3): > 0 caps the blocks-per-SM figure that sizes the grid (the 8-row chunks of a T > 8 argmax launch must all use the same grid)
   const int32_t* active = nullptr;  // optional: *active == 0 -> the launch does nothing (chain-skip of the drafter)
   bool pdl = false;
 };

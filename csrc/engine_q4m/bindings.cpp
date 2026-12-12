@@ -843,7 +843,7 @@ NB_MODULE(_dgxi_q4m, m) {
         }
         return nb::make_tuple(np16(s, {t.size(), (size_t)q4m::H}), np16(x2, {t.size(), (size_t)q4m::H4}));
       })
-      // sampler (Phase 6d port) seams
+      // sampler seams
       .def("samp_setup", [](PyEngine& p, I64 prompt, float temperature, int top_k, float top_p, float min_p, float rep, float pres, float freq, uint64_t seed) {
         q4m::Engine::SamplingParams sp = mk_sp(temperature, top_k, top_p, min_p, rep, pres, freq, seed);
         nb::gil_scoped_release rel;

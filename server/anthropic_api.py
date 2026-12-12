@@ -41,7 +41,7 @@ def _err(ex):
 async def _prompt(cfg, tmpl, body, tspec=None, host=None, count=False):
     """-> (text, ids, start_reasoning). tspec: the ToolSpec (tools rendered, forced prefix); None renders no tools.
     count: token counting only (qwen4_moe: images are decoded and sized, but their pixels are not computed)."""
-    vis = getattr(host, "vision", None)  # qwen4_moe image input (server/vision_api_q4m.py); the other model's host has none
+    vis = getattr(host, "vision", None)  # qwen4_moe image input (server/vision_api_q4m.py); a host without it has none
     job = None
     if vis is None:
         messages, prefill = anthropic_messages(body)
@@ -68,7 +68,7 @@ async def _prompt(cfg, tmpl, body, tspec=None, host=None, count=False):
 async def count_tokens(request):
     app = request.app.state
     # review 3 (review-2 L7), qwen4_moe: counting needs no engine; a full generation queue must not refuse it (Claude Code counts while its own requests are queued).
-    # Only the tokenisation semaphore still applies. Hosts without `admission` (the other model): nothing changes.
+    # Only the tokenisation semaphore still applies. Hosts without `admission`: nothing changes.
     adm = getattr(app.host, "admission", None)
     try:
         with (adm.exempt() if adm is not None else contextlib.nullcontext()):
@@ -142,7 +142,7 @@ async def messages(request):
 
     # review fixes (M3), qwen4_moe (host.usage_at_start): the cache split of the prompt is known only once the prefill has run. message_start is held
     # until the first engine event (SSE comment lines keep the connection alive meanwhile) and carries the final split, input_tokens +
-    # cache_read_input_tokens == prompt tokens, the same numbers as message_delta. Other models: message_start at once, as before.
+    # cache_read_input_tokens == prompt tokens, the same numbers as message_delta. Hosts without it: message_start at once.
     hold = bool(getattr(app.host, "usage_at_start", False))
 
     async def stream():

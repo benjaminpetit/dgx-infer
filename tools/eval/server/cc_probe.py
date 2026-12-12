@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """G1.5 Claude Code size probe: rendered prompt tokens of captured /v1/messages request bodies (system, messages, tools).
 
-  tools/eval/layer_diff/run.sh pycpu tools/eval/server/cc_probe.py --model /model build/cc_req*.json
+  tools/server/run_cpu.sh tools/eval/server/cc_probe.py --model /model build/cc_req*.json
 Capture the bodies by pointing ANTHROPIC_BASE_URL at any endpoint that saves POST bodies (the request is the same either way).
 """
 import argparse
@@ -14,8 +14,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 from server.config import ServerConfig, load_model_defaults  # noqa: E402
 from server.anthropic_api import _prompt  # noqa: E402
 from server.convert import anthropic_tool_spec  # noqa: E402
-from server.template import ChatTemplate  # noqa: E402
-from server.tokenizer import Tok  # noqa: E402
+from server.model_select import make_template, make_tok  # noqa: E402
 
 
 def main():
@@ -23,8 +22,8 @@ def main():
     ap.add_argument("--model", default="/model")
     ap.add_argument("files", nargs="+")
     a = ap.parse_args()
-    tok = Tok(a.model)
-    tmpl = ChatTemplate(a.model, tok)
+    tok = make_tok(a.model)
+    tmpl = make_template(a.model, tok)
     cfg = load_model_defaults(ServerConfig(model=a.model))
     for f in a.files:
         b = json.load(open(f))

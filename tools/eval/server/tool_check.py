@@ -5,7 +5,7 @@
 schema-typed arguments, and a follow-up turn with the tool result must give a final answer. Plus tool_choice
 required / named / none, two parallel calls, and parallel tool calls off.
 
-  tools/eval/layer_diff/run.sh pycpu tools/eval/server/tool_check.py --base http://127.0.0.1:8000
+  tools/server/run_cpu.sh tools/eval/server/tool_check.py --base http://127.0.0.1:8000
 """
 import argparse
 import json

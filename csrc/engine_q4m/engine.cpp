@@ -48,21 +48,12 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   // ---- end PLE offload
   cudaStream_t s;
   CUDA_CHECK(cudaStreamCreate(&s));
-  try {
-    rep_ = load_engine_weights(model_dir, o, w_, s);
-  } catch (...) {
-    cudaStreamDestroy(s);  // review 4 (H8)
-    throw;
-  }
+  rep_ = load_engine_weights(model_dir, o, w_, s);
   cudaStreamDestroy(s);
   if (!rep_.ok()) throw std::runtime_error("q4m weight load failed (see load_report)");
-  // review 4 (H8): a throw below skips ~Engine: the process-wide repacked copies and the PLE store are released here (the repack registry would otherwise refuse every later Engine)
-  bool tc_mine = false, ple_mine = false;
-  try {
   dq_init();  // DQ: the drafter's compressed copies (env switches, default off)
   if (tc_rows_on()) {  // TC1: the main model's weights (not the drafters') run on the tensor-core row kernels
     if (tc_repack_any()) throw std::runtime_error("TC2: a previous Engine of this process still owns repacked weight copies (one Engine per process with DGXI_TC_REPACK)");
-    tc_mine = true;
     if (tc_repack_on()) {  // TC2: refuse before copying what cannot fit: copies (about 3 GiB dense, 0.4 GiB per MoE layer with =2) + the arena + the 4 GiB reserve of mem_guard
       size_t need = 3ull << 30;
       if (tc_repack_experts_on())
@@ -148,7 +139,6 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
     std::fprintf(stderr, "[tc-rows] DGXI_TC_ROWS=1: main-model GEMV / HC / MoE on the row-invariant tensor-core kernels\n");
   }
   ple_open_store(model_dir);  // PLE offload: the sidecar's identity is checked against the loaded checkpoint before anything is served
-  ple_mine = true;
   arena_.buf = DeviceBuffer::alloc(cfg.arena_mib << 20);
   kv_fp8_ = cfg.kv_fp8;
   moe_mode_ = cfg.moe_mode;
@@ -183,11 +173,6 @@ Engine::Engine(const std::string& model_dir, const EngineConfig& cfg) : cfg_(cfg
   screen_build();  // SH2: the INT8 screening copy of the lm_head (default on; DGXI_SCREEN_HEAD=0 disables)
   if (cfg.load_vision) vis_ = std::make_unique<VisionTower>(model_dir);  // phase V
   reset();
-  } catch (...) {
-    if (tc_mine) tc_repack_free_all();
-    if (ple_mine) ple_close_store();
-    throw;
-  }
 }
 
 Engine::~Engine() {
@@ -637,7 +622,6 @@ void Engine::forward(const std::vector<int64_t>& ids, int start, std::vector<uin
     DeviceBuffer idd = DeviceBuffer::alloc((size_t)T * 8);
     CUDA_CHECK(cudaMemcpy(idd.ptr, ids.data(), (size_t)T * 8, cudaMemcpyHostToDevice));
     embed_streams(w_.embed.as<bf16>(), idd.as<int64_t>(), T, X.as<bf16>());
-    vis_inject(X.as<bf16>(), sp, T, 0);  // review 4 (H12): image rows take the vision features here as in the fast prefill (no-op for text)
     if (tap_) {
       arena_.off = 0;
       bf16* e = A<bf16>((size_t)T * H);

@@ -1,5 +1,5 @@
 """Review 3 (the rest of docs/qwen4_q10_review.md and docs/qwen4_review2.md, see docs/qwen4_review2_fixes.md "Round 3"): the Python side, q4m hooks only.
-CPU only. The shared modules stay untouched for the other model: every change lives behind `host.admission` / the q4m tokenizer's parser classes."""
+CPU only. Every change lives behind `host.admission` / the q4m tokenizer's parser classes."""
 import asyncio
 import json
 import threading
@@ -191,7 +191,7 @@ def test_q4m_parser_emits_the_scrubbed_call():
     ev += p.flush(True)
     calls = [v for k, v in ev if k == "tool_call"]
     assert len(calls) == 1 and calls[0].args == {"p": "1e999"}
-    # the shared parser keeps its behaviour (the other model): inf
+    # the shared parser keeps its behaviour (the base parser): inf
     q = ToolCallParser({"f": {"name": "f", "parameters": {"properties": {"p": {"type": "number"}}}}})
     ev = q.feed([("content", "<tool_call>\n<function=f>\n<parameter=p>\n1e999\n</parameter>\n</function>\n</tool_call>")]) + q.flush(True)
     assert [v for k, v in ev if k == "tool_call"][0].args["p"] == float("inf")

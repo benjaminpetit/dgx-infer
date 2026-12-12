@@ -115,7 +115,6 @@ void Engine::mtp_pf_chunk(const int64_t* next_ids, int m, int pos0) {
   AttnCache& c = kv_.at(c_.n_layers);
   if (c.len != pos0) throw std::runtime_error("mtp_pf_chunk: MTP KV length " + std::to_string(c.len) + " != pos0 " + std::to_string(pos0));
   if (pos0 + m > live_cap()) throw std::runtime_error("mtp_pf_chunk: max_seq exceeded");
-  vis_check_rows(pos0 + m);
   MtpPf::Ev ev{};
   cudaEventCreate(&ev.a);
   cudaEventCreate(&ev.b);

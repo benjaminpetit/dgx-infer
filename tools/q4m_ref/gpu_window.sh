@@ -7,7 +7,7 @@ set -u
 cd "$(dirname "$0")/../.."
 ST=build/q4m_status.txt
 OWNER_DIR=$HOME/src/dgx-infer
-COMPOSE="docker compose -f $OWNER_DIR/docker/compose.yml"
+COMPOSE="docker compose -f $OWNER_DIR/docker/compose.q4m.yml"
 LABEL=${1:?label}
 shift
 ts() { date -Is; }

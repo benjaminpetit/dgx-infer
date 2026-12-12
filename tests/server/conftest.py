@@ -1,5 +1,5 @@
 """FakeEngine fixtures: a real uvicorn server on a free port (so client disconnects are real), the real tokenizer and template.
-Run: tools/eval/layer_diff/run.sh pycpu -m pytest -q tests/server"""
+Run: tools/server/run_cpu.sh -m pytest -q tests/server"""
 import http.client
 import json
 import os

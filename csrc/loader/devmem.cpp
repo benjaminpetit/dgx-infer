@@ -1,4 +1,4 @@
-// Phase 8.0 memory audit: a registry of live DeviceBuffer (and pinned staging) allocations by tag.
+// Memory audit: a registry of live DeviceBuffer (and pinned staging) allocations by tag.
 #include <mutex>
 #include <unordered_map>
 

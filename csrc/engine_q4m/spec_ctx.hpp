@@ -131,7 +131,7 @@ struct Engine::SpecCtx {
   int64_t n_rows = 0;
   double alpha_num[8] = {0}, alpha_den[8] = {0};
   bool warmed = false;
-  // sampling (Phase 6d port)
+  // sampling
   SampDev* samp = nullptr;
   int32_t* counts = nullptr;
   uint32_t* pbits = nullptr;
