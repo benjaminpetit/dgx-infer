@@ -76,7 +76,8 @@ def main(argv=None):
     fields, argv = image_args(argv)
     vision_q4m.configure(**fields)
     try:  # a preprocessor_config.json this server does not reproduce (or --image-max-pixels outside the checkpoint's range) stops the start
-        vision_q4m.load_proc_config(m, fields["max_pixels"])
+        if fields["max_count"] != 0:  # review 4 (M1): --image-max-count 0 = image input off, nothing to validate
+            vision_q4m.load_proc_config(m, fields["max_pixels"])
     except ValueError as ex:
         if not str(ex).startswith("no preprocessor_config.json"):  # a missing file only disables images (logged by the host)
             raise SystemExit(f"qwen4_moe image input: {ex}")

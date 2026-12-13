@@ -8,10 +8,10 @@ import time
 
 from starlette.responses import JSONResponse
 
-from server.convert import (BadRequest, ServerBusy, anthropic_messages, anthropic_tool_spec, build_prompt, check_prompt, max_new_of,
+from server.convert import (BadRequest, ServerBusy, anthropic_messages, anthropic_tool_spec, build_prompt, check_max_tokens, check_prompt, max_new_of,
                             resolve_sampling, run_cpu, stop_ids_of, stop_strings_of, thinking_kwargs)
 from server.engine import SESS_DONE, NotReady, Overloaded
-from server.gen import Gen, GenStreamingResponse, coalesce
+from server.gen import Gen, GenStreamingResponse, coalesce, debug_wanted
 
 log = logging.getLogger("dgxi")
 PING_S = 10.0  # keep-alive while the engine is queued or prefilling (a cold 128K prefill takes about 45 s); <= 15 s apart
@@ -85,22 +85,26 @@ async def messages(request):
     try:
         body = await _body(request)
         tspec = anthropic_tool_spec(body)
+        if body.get("stream") is not None and not isinstance(body["stream"], bool):  # review 4 (L10)
+            raise BadRequest("stream must be a boolean")
+        # review 4 (M4): the cheap validation runs before the expensive prompt build
+        if body.get("max_tokens") is None:  # D6: an explicit null is not "unbounded"
+            raise BadRequest("max_tokens: field required")
+        check_max_tokens(body["max_tokens"])
+        samp_body = {k: body[k] for k in ("temperature", "top_p", "top_k") if k in body}
+        sampling, _ = resolve_sampling(cfg, samp_body)
+        stops = stop_strings_of(body.get("stop_sequences"), "stop_sequences")
+        stop_ids = stop_ids_of(cfg, [])
         _, ids, start_reasoning = await _prompt(cfg, tmpl, body, tspec, app.host)
         P = len(ids)
         if P >= cfg.max_seq and body.get("tools"):
             log.info("messages with %d tools: prompt %d tokens >= max_seq %d (model %s)", len(body["tools"]), P,
                      cfg.max_seq, body.get("model"))
         check_prompt(cfg, P, api="anthropic")
-        if body.get("max_tokens") is None:  # D6: an explicit null is not "unbounded"
-            raise BadRequest("max_tokens: field required")
         max_new = max_new_of(cfg, P, body["max_tokens"])
-        samp_body = {k: body[k] for k in ("temperature", "top_p", "top_k") if k in body}
-        sampling, _ = resolve_sampling(cfg, samp_body)
-        stops = stop_strings_of(body.get("stop_sequences"), "stop_sequences")
-        stop_ids = stop_ids_of(cfg, [])
     except BadRequest as ex:
         return _err(ex)
-    debug = request.headers.get("x-dgxi-debug") == "1"
+    debug = debug_wanted(request)
     g = Gen(app.host, app.tok, ids, max_new, stop_ids, stops, sampling, start_reasoning, api="messages", debug=debug,
             tools=tspec)
     try:
@@ -112,7 +116,7 @@ async def messages(request):
     except RuntimeError as ex:
         return ant_error(400, str(ex))
     mid = "msg_" + secrets.token_hex(12)
-    model = body.get("model") or cfg.served_name
+    model = body["model"] if isinstance(body.get("model"), str) and body["model"] else cfg.served_name  # review 4 (L10): only a string is echoed
 
     def stop_fields():
         if g.pipe.stopped is not None and not g.pipe.tool_calls:

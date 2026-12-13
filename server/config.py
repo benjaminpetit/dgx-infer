@@ -95,7 +95,7 @@ def parse_args(argv=None):
             raise SystemExit(f"invalid value for {name}")
     if a.ngram_table != "resident":
         if not a.ngram_sidecar:
-            raise SystemExit(f"--ngram-table {a.ngram_table} needs --ngram-sidecar PATH (build it with ngram_sidecar build)")
+            raise SystemExit(f"--ngram-table {a.ngram_table} needs --ngram-sidecar PATH (build it with ngram_sidecar_q4m build)")
         if not a.fake and not os.path.isfile(a.ngram_sidecar):
             raise SystemExit(f"--ngram-sidecar {a.ngram_sidecar}: no such file (build it with ngram_sidecar_q4m build --model DIR --out PATH)")
         mdir = os.path.realpath(a.model)

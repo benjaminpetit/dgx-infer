@@ -51,8 +51,10 @@ __global__ void __launch_bounds__(128) ple_lookup_dev_staged_kernel(const PleArg
   if (sd.ready) {  // late staging: wait until the host has filled the (host-mapped) rows of this cycle
     if (d == 0) {
       const unsigned long long t0 = clock64();
-      uint32_t r;
-      for (;;) {
+      uint32_t r = 0;
+      // review 4 (H13): an earlier row of this cycle already timed out or was aborted: do not spin for another minute per row
+      if ((*(volatile const int*)sd.err & (8 | 16)) != 0) r = 3;
+      while (!r) {
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(r) : "l"(sd.ready) : "memory");
         if (r) break;
         if ((unsigned long long)clock64() - t0 > 120000000000ULL) {  // about a minute: the host is dead; the fetch timeout of the host is shorter

@@ -53,7 +53,8 @@ class Auth:
                 resp = anthropic_api.ant_error(529 if st.host.error is None else 500, msg,
                                                "overloaded_error" if st.host.error is None else "api_error")
             else:
-                resp = openai_api.oai_error(503 if st.host.error is None else 500, msg, "overloaded_error")
+                resp = openai_api.oai_error(503 if st.host.error is None else 500, msg,
+                                              "overloaded_error" if st.host.error is None else "server_error")  # review 4 (L10)
         if resp is not None:
             return await resp(scope, receive, send)
         return await self.app(scope, receive, send)

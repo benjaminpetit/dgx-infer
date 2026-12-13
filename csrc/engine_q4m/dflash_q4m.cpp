@@ -847,9 +847,14 @@ std::vector<int32_t> Engine::df_cycle() {
   if (ple_) {
     SpecDev lastp = S.last;  // PLD1: the rows of this cycle are staged from the drafts it really consumes
     if (pm > 0) std::memcpy(lastp.draft, pd, (size_t)pm * 4);
-    ple_spec_stage(lastp, T);
-    ple_verify_post_launch(T);
-    ple_early_issue(S.dev, 0, f.s);
+    try {
+      ple_spec_stage(lastp, T);
+      ple_verify_post_launch(T);
+      ple_early_issue(S.dev, 0, f.s);
+    } catch (...) {
+      S.fatal = true;  // review 4 (H13): the verify graph is already launched
+      throw;
+    }
   }
   CUDA_CHECK(cudaMemcpyAsync(S.host, S.dev, sizeof(SpecDev), cudaMemcpyDeviceToHost, f.s));
   if (adapt && !S.sampling && !pnoq) CUDA_CHECK(cudaMemcpyAsync(D.hsc, D.scores, (size_t)k * DF_KSEL * sizeof(float), cudaMemcpyDeviceToHost, f.s));  // A2: same sync, no new one (A3: sampled requests read conf[] of the SpecDev copy above)

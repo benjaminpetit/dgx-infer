@@ -12,7 +12,7 @@
 # Network exposure (review fixes M2, owner decision kept): the port is published on ${DGXI_BIND:-0.0.0.0}, i.e. on the LAN, and DGXI_API_KEY defaults to
 # empty, i.e. no authentication. Set DGXI_BIND=127.0.0.1 to publish on the host's loopback only, and DGXI_API_KEY=... to require a key (x-api-key or
 # Authorization: Bearer) on /v1/* and /dgxi/*; /health stays open. Without a key the server logs a warning at startup, and `x-dgxi-debug: 1` (generated
-# token ids and engine stats) is open to every caller that can reach the port. DGXI_TOK_CONCURRENCY (default 2) bounds the concurrent prompt
+# token ids and engine stats) is open to every caller that can reach the port. With a key set it is refused unless DGXI_DEBUG_HEADER=1 (0 = always refused). DGXI_TOK_CONCURRENCY (default 2) bounds the concurrent prompt
 # tokenisations; a request is refused with 503 / 529 (before any tokenisation) when queued + running + being prepared requests reach --max-queue.
 # Fatal engine error (review fixes M1): after a sticky CUDA error (illegal address, ECC, Xid reset) the engine latches, /health returns 500 and, after
 # DGXI_FATAL_EXIT_S seconds (default 10), the server exits with status 70; Docker does not restart an unhealthy container, but `restart: unless-stopped`
@@ -35,7 +35,7 @@ services:
     ipc: host
     ulimits: {memlock: -1}
     volumes: ["${DGXI_MODEL_DIR:-${HOME}/models/qwen4-35b-a3b-nvfp4-lil-mtp1207}:/model:ro", "${DGXI_NGRAM_DIR:-${HOME}/dgxi-ngram-q4m}:/ngram:ro", "${DGXI_DFLASH_DIR:-${HOME}/models/qwen4-dflash2}:/dflash:ro"]
-    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}", "DGXI_MTP_EXP_FP4=${DGXI_MTP_EXP_FP4:-1}", "DGXI_MTP_DENSE_FP8=${DGXI_MTP_DENSE_FP8:-1}", "DGXI_MTP_HEAD_FP8=${DGXI_MTP_HEAD_FP8:-1}", "DGXI_QSA_ONEPASS=${DGXI_QSA_ONEPASS:-1}", "DGXI_QSA_ONEPASS_B=${DGXI_QSA_ONEPASS_B:-1}", "DGXI_PF_DEFER_AHEAD=${DGXI_PF_DEFER_AHEAD:-1}"]
+    environment: ["DGXI_API_KEY=${DGXI_API_KEY:-}", "DGXI_TOK_CONCURRENCY=${DGXI_TOK_CONCURRENCY:-2}", "DGXI_FATAL_EXIT_S=${DGXI_FATAL_EXIT_S:-10}", "DGXI_DEBUG_HEADER=${DGXI_DEBUG_HEADER:-}", "DGXI_DF_SAMPLED=${DGXI_DF_SAMPLED:-0}", "DGXI_PLD=${DGXI_PLD:-1}", "DGXI_PLD_MTP=${DGXI_PLD_MTP:-1}", "DGXI_MTP_EXP_FP4=${DGXI_MTP_EXP_FP4:-1}", "DGXI_MTP_DENSE_FP8=${DGXI_MTP_DENSE_FP8:-1}", "DGXI_MTP_HEAD_FP8=${DGXI_MTP_HEAD_FP8:-1}", "DGXI_QSA_ONEPASS=${DGXI_QSA_ONEPASS:-1}", "DGXI_QSA_ONEPASS_B=${DGXI_QSA_ONEPASS_B:-1}", "DGXI_PF_DEFER_AHEAD=${DGXI_PF_DEFER_AHEAD:-1}"]
     # DQ (docs/qwen4_results.md "DQ"): MTP drafter weights compressed at load (experts NVFP4 W4A16, attention / fc / draft head FP8 W8A16); drafter-only, the target verifies every token (exact); -1.8 ms per K = 2 cycle, +4 .. 9 % tok/s. 0 turns each off. DGXI_DF_HEAD_FP8 / DGXI_DF_MLP_FP4 (DFlash drafter) stay off.
     # QS (docs/qwen4_results.md "QS"): one-pass QSA select for the verify rows; bitwise exact; +3 % at 30K, +6 % at 100K, +16 % at 250K context. The C++ default is OFF; DGXI_QSA_ONEPASS=0 turns it off here.
     # QB (docs/qwen4_results.md "QB"): the same one-pass select for the BATCHED cycles (2-4 concurrent requests at long context); bitwise exact; 4 requests: +7.5 % cycle speed at 76K, +12 % at 120K, 0 at <= 32K. The C++ default is OFF; DGXI_QSA_ONEPASS_B=0 turns it off here.
@@ -58,7 +58,7 @@ services:
               "--drafter", "dflash", "--dflash-dir", "/dflash"]
     deploy: {resources: {reservations: {devices: [{driver: nvidia, count: all, capabilities: [gpu]}]}}}
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3

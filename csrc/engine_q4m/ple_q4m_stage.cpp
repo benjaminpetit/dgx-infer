@@ -104,8 +104,8 @@ struct PleStage::Worker {
 
 std::shared_ptr<PleStage::Job> PleStage::submit_gather(Buf& b, std::vector<int64_t> ids) {
   if (!wk_) {
-    wk_ = std::make_unique<Worker>();
-    Worker* w = wk_.get();
+    auto nw = std::make_unique<Worker>();  // review 4 (H14): wk_ is set only once the thread runs (a failed std::thread left a worker nobody serves, and every wait_job hung)
+    Worker* w = nw.get();
     w->th = std::thread([this, w] {
       for (;;) {
         Task t;
@@ -132,6 +132,7 @@ std::shared_ptr<PleStage::Job> PleStage::submit_gather(Buf& b, std::vector<int64
         t.job->cv.notify_all();
       }
     });
+    wk_ = std::move(nw);
   }
   auto job = std::make_shared<Job>();
   {
@@ -159,6 +160,12 @@ bool PleStage::stop_worker(int ms) {
   {
     std::lock_guard<std::mutex> lk(wk_->m);
     wk_->quit = true;
+    for (Task& t : wk_->q) {  // review 4 (H14): a dropped task completes with an error instead of leaving its wait_job caller hanging
+      std::lock_guard<std::mutex> jl(t.job->m);
+      t.job->err = std::make_exception_ptr(std::runtime_error("PleStage: the staging worker was stopped"));
+      t.job->done = true;
+      t.job->cv.notify_all();
+    }
     wk_->q.clear();
   }
   wk_->cv.notify_all();

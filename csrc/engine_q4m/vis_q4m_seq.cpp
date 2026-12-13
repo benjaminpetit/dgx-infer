@@ -59,16 +59,18 @@ void Engine::vis_seq_set(const std::vector<SeqImage>& imgs, int T) {
   text(T);
   CUDA_CHECK(cudaDeviceSynchronize());
   VisSeq& V = vseq_[vslot()];
-  V = VisSeq();
-  V.T = T;
-  V.off = st_idx - T;  // rope position of a row after the prompt = row + off (vLLM's mrope_position_delta)
-  V.imgs = imgs;
-  V.p3 = DeviceBuffer::alloc(p3.size() * 4);
-  V.cs = DeviceBuffer::alloc((size_t)T * 64 * 4);
-  CUDA_CHECK(cudaMemcpy(V.p3.ptr, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice));
-  vis_rope_table3(V.p3.as<int32_t>(), T, V.cs.as<float>(), 0);
+  V = VisSeq();  // off until every buffer below exists (review 4 C5: a failed allocation must not leave a sequence that is on with null device pointers)
+  VisSeq nv;
+  nv.T = T;
+  nv.off = st_idx - T;  // rope position of a row after the prompt = row + off (vLLM's mrope_position_delta)
+  nv.imgs = imgs;
+  nv.p3 = DeviceBuffer::alloc(p3.size() * 4);
+  nv.cs = DeviceBuffer::alloc((size_t)T * 64 * 4);
+  CUDA_CHECK(cudaMemcpy(nv.p3.ptr, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice));
+  vis_rope_table3(nv.p3.as<int32_t>(), T, nv.cs.as<float>(), 0);
   CUDA_CHECK(cudaStreamSynchronize(0));
-  V.host_p3 = std::move(p3);
+  nv.host_p3 = std::move(p3);
+  V = std::move(nv);
 }
 
 void Engine::vis_inject(bf16* X, int row0, int n, cudaStream_t s) {

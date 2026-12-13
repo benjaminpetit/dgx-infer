@@ -180,6 +180,15 @@ bool Runner::admit_one(std::shared_ptr<Session> sp) {
     claim_hi_ = 0;
     pin_ = nullptr;
     lp_act_ = &a;
+    {  // review 4 (H9): a logprobs request holds its slot like any other: the destructor cancels it, depth() / active() / slot_info() see it
+      std::lock_guard<std::mutex> lk(mu_);
+      running_s_.push_back(sp);
+      int n = 1;
+      for (auto& x : acts_) n += x->ph != Act::END;
+      running_ = n;
+      slot_state_[slot].busy = true;
+      slot_state_[slot].rows = (int)r.prompt.size();
+    }
     try {
       run_logprobs(s, cs);
     } catch (const std::exception& ex) {
@@ -191,6 +200,15 @@ bool Runner::admit_one(std::shared_ptr<Session> sp) {
     }
     lp_act_ = nullptr;
     pin_ = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      running_s_.erase(std::remove(running_s_.begin(), running_s_.end(), sp), running_s_.end());
+      int n = 0;
+      for (auto& x : acts_) n += x->ph != Act::END;
+      running_ = n;
+      slot_state_[slot].busy = false;
+      slot_state_[slot].rows = 0;
+    }
     {
       std::lock_guard<std::mutex> lk(s.mu_);
       s.stats_.restore_ms = cs.restore_ms;
@@ -225,7 +243,7 @@ bool Runner::admit_one(std::shared_ptr<Session> sp) {
         break;
       }
     running_s_.push_back(sp);
-    int n = 0;
+    int n = lp_act_ ? 1 : 0;
     for (auto& x : acts_) n += x->ph != Act::END;
     running_ = n;
     slot_state_[slot].busy = true;
@@ -556,7 +574,7 @@ void Runner::finish_act(Act& a, const char* why, const std::string& err0) {
   a.ph = Act::END;
   std::lock_guard<std::mutex> lk(mu_);
   running_s_.erase(std::remove(running_s_.begin(), running_s_.end(), a.s), running_s_.end());
-  int n = 0;
+  int n = lp_act_ ? 1 : 0;
   for (auto& x : acts_)
     if (x->ph != Act::END) ++n;
   running_ = n;
@@ -639,6 +657,9 @@ bool Runner::prefill_chunk(Act& a) {
     const bool stop = std::find(r.stop.begin(), r.stop.end(), tok0) != r.stop.end();
     if (stop) finish_act(a, "stop");
     else if (a.emitted >= a.max_new || e_.slot_done(a.slot)) finish_act(a, "length");
+  } catch (const Engine::SpecCancelled&) {  // review 4 (H11): a cancel during the image encode (start_act) is a cancel, not an error
+    leave(a);
+    if (a.ph != Act::END) finish_act(a, "cancelled");
   } catch (const std::exception& ex) {
     leave(a);
     if (a.ph != Act::END) finish_act(a, "error", ex.what());
@@ -798,7 +819,7 @@ bool Runner::try_move(Act& a) {
     if (!busy[i] && e_.slot_cap(i) > cap_old && e_.slot_cap(i) >= need && (dst < 0 || e_.slot_cap(i) < e_.slot_cap(dst))) dst = i;
   if (dst < 0) return false;
   try {
-    const int np = std::min((a.T + a.emitted + 64 + kPR - 1) / kPR, (int)pvers_[dst].size());
+    const int np = std::min({(a.T + a.emitted + 64 + kPR - 1) / kPR, (int)pvers_[dst].size(), (int)pvers_[old].size()});  // review 4 (H1): both slots' version tables
     e_.slot_bind(dst);
     cslot_ = dst;
     claim_hi_ = 0;
@@ -807,9 +828,10 @@ bool Runner::try_move(Act& a) {
     std::vector<int> pages(np);
     for (int p = 0; p < np; ++p) pages[p] = p;
     cow_pages(pages, nullptr, &a.cs);  // the entries homed in the destination that use these pages: saved, re-homed or dropped
-    for (int p = 0; p < np; ++p) pvers_[dst][p] = pvers_[old][p];
+    for (int p = 0; p < np; ++p) pvers_[dst][p] = ++ver_ctr_;  // review 4 (H1): the destination's pages are about to be overwritten: unknown contents until the move has succeeded
     const int new_max = std::min(a.max_req, e_.slot_cap(dst) - a.T - 16);
     e_.slot_move(old, dst, new_max);
+    for (int p = 0; p < np; ++p) pvers_[dst][p] = pvers_[old][p];  // the page versions travel with the pages
     std::fprintf(stderr, "[dgxi] request %llu moved from slot %d (%d rows) to slot %d (%d rows) at %d rows, max_new %d -> %d\n", (unsigned long long)a.id, old,
                  cap_old, dst, e_.slot_cap(dst), a.T + a.emitted, a.max_new, new_max);
     a.slot = dst;

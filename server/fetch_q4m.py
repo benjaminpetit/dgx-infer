@@ -17,6 +17,7 @@ import http.client
 import ipaddress
 import socket
 import ssl
+import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
@@ -106,6 +107,18 @@ class Fetcher:
             # connect to the address that was checked, not to the name; HTTPSConnection still wraps with server_hostname=host
             conn._create_connection = (lambda addr, timeout=None, source_address=None, _ip=ip, _c=socket.create_connection:
                                        _c((_ip, addr[1]), timeout, source_address))
+            # review 4 (H19): a hard wall-clock cut-off. A per-recv timeout is reset by every trickled byte (slowloris); closing the socket at the
+            # deadline ends a read wherever it hangs (connect excepted: that has its own timeout)
+            def _cut(_c=conn):
+                try:
+                    if _c.sock is not None:
+                        _c.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                _c.close()
+            watchdog = threading.Timer(remaining, _cut)
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 path = (u.path or "/") + (("?" + u.query) if u.query else "")
                 conn.request("GET", path, headers={"Host": u.netloc.rpartition("@")[2], "User-Agent": "dgxi-image-fetch", "Accept": "image/*",
@@ -119,7 +132,7 @@ class Fetcher:
                 if resp.status != 200:
                     raise ImageError(f"image url: the server answered HTTP {resp.status}", code="invalid_image_url")
                 cl = resp.getheader("Content-Length")
-                if cl and cl.isdigit() and int(cl) > self.max_bytes:
+                if cl and cl.isascii() and cl.isdigit() and len(cl) <= 20 and int(cl) > self.max_bytes:  # review 4 (M5): int('²') / 5000 digits raise ValueError
                     raise ImageError(f"image is larger than the {self.max_bytes} byte limit (--image-max-bytes-mib)", code="image_too_large")
                 chunks, n = [], 0
                 while True:
@@ -128,7 +141,7 @@ class Fetcher:
                         raise ImageError(f"image url: fetch timed out after {self.timeout:g} s", code="image_fetch_timeout")
                     if conn.sock is not None:
                         conn.sock.settimeout(remaining)
-                    c = resp.read(65536)
+                    c = resp.read1(65536)  # review 4 (H19): read() loops recv() until 64 KiB arrive; read1() returns what one recv gave
                     if not c:
                         break
                     n += len(c)
@@ -140,8 +153,17 @@ class Fetcher:
                 raise
             except (socket.timeout, TimeoutError):
                 raise ImageError(f"image url: fetch timed out after {self.timeout:g} s", code="image_fetch_timeout")
-            except (OSError, http.client.HTTPException, ssl.SSLError) as ex:
+            except AttributeError:  # the watchdog closed the response under a read (http.client then trips over its own closed fp)
+                if time.monotonic() >= deadline:
+                    raise ImageError(f"image url: fetch timed out after {self.timeout:g} s", code="image_fetch_timeout")
+                raise
+            except UnicodeError:  # review 4 (M5): a non-ASCII path / host is encoded by http.client
+                raise ImageError("image url: the URL must be ASCII (percent-encode it)", code="invalid_image_url")
+            except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as ex:
+                if time.monotonic() >= deadline:  # the watchdog closed the socket
+                    raise ImageError(f"image url: fetch timed out after {self.timeout:g} s", code="image_fetch_timeout")
                 last = ex  # try the next address of the name
             finally:
+                watchdog.cancel()
                 conn.close()
         raise ImageError(f"image url: cannot fetch ({type(last).__name__}: {last})", code="invalid_image_url")

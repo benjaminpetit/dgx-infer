@@ -32,6 +32,7 @@ __global__ void __launch_bounds__(256) moe_topk_kernel(const bf16* rlog, int32_t
   const float ex = expf(__fsub_rn(l, m));
   const float sum = block_sum<256>(ex, red);
   float cur = __fdiv_rn(ex, sum);
+  if (!(cur >= 0.f)) cur = -1.f;  // review 4 (H16): NaN logits select 8 distinct experts (finite softmax values are >= 0: unchanged)
   pdl_trigger();
   for (int r = 0; r < TOPK; ++r) {
     float bv = cur;

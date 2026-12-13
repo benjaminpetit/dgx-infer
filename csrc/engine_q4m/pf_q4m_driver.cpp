@@ -352,6 +352,7 @@ void Engine::pf_qsa(int L, const LayerW& lw, int T, int pos0, const bf16* X) {
   AttnCache& c = kv_.at(L);
   if (c.len != pos0) throw std::runtime_error("q4m pf_qsa: KV length " + std::to_string(c.len) + " != pos0 " + std::to_string(pos0));
   if (pos0 + T > live_cap()) throw std::runtime_error("q4m pf_qsa: max_seq exceeded");
+  vis_check_rows(pos0 + T);
   if (q.q.fmt != WFmt::MXFP8 || q.k.fmt != WFmt::MXFP8 || q.v.fmt != WFmt::MXFP8 || q.o.fmt != WFmt::MXFP8)
     throw std::runtime_error("q4m pf_qsa: expects MXFP8 q/k/v/o");
   const bool fp8 = kv_fp8_;

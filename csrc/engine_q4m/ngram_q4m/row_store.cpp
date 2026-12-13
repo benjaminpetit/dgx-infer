@@ -1,3 +1,4 @@
+#include <system_error>
 #include "engine_q4m/ngram_q4m/row_store.hpp"
 
 #include <fcntl.h>
@@ -237,7 +238,12 @@ void RowStore::lru_put(int64_t id, const uint8_t* rec) {
   }
   slots_[s].id = id;
   std::memcpy(slots_[s].rec, rec, kRowBytes);
-  map_.emplace(id, s);
+  try {
+    map_.emplace(id, s);
+  } catch (...) {  // review 4 (H15): bad_alloc must not leak the slot
+    free_.push_back(s);
+    throw;
+  }
   lru_front(s);
 }
 
@@ -258,11 +264,12 @@ bool RowStore::read_item(int64_t id, uint8_t* page, uint8_t* out, std::shared_pt
     const ssize_t r = o_.pread_fn ? o_.pread_fn(fd_, page + got, kPage - got, (int64_t)(off + got))
                                   : ::pread(fd_, page + got, kPage - got, (off_t)(off + got));
     if (r < 0) {
-      if (errno == EINTR) continue;
+      const int e_no = errno;  // review 4 (H15): saved before anything allocates; std::strerror is not thread-safe (up to 256 readers)
+      if (e_no == EINTR) continue;
       st_.err_io.fetch_add(1, std::memory_order_relaxed);
       err = std::make_shared<RowStoreError>(RowStoreError::Io, id,
                                             "PLE sidecar I/O error reading " + row_str(id) + " at offset " + std::to_string(off) + ": " +
-                                                std::strerror(errno) + direct_hint(errno, o_.direct));
+                                                std::generic_category().message(e_no) + direct_hint(e_no, o_.direct));
       return false;
     }
     if (r == 0) break;

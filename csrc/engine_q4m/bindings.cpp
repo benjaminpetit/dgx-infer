@@ -70,9 +70,12 @@ nb::dict check_load(const std::string& model_dir, std::vector<int> layers, bool 
   CUDA_CHECK(cudaStreamCreate(&s));
   q4m::EngineWeights w;
   q4m::LoadReport r;
-  {
+  try {
     nb::gil_scoped_release rel;
     r = q4m::load_engine_weights(model_dir, o, w, s);
+  } catch (...) {
+    cudaStreamDestroy(s);  // review 4 (H8)
+    throw;
   }
   cudaStreamDestroy(s);
   nb::dict d, g;

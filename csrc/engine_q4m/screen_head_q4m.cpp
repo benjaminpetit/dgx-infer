@@ -176,6 +176,7 @@ void Engine::screen_probe(const uint16_t* h, int R, bool sampled, const Sampling
   if (!scr_) throw std::runtime_error("screen_probe: the screening head is not enabled (refused at load, or DGXI_SCREEN_HEAD=0)");
   spec_alloc();
   if (R < 1 || R > TMAX) throw std::runtime_error("screen_probe: 1..16 rows");
+  if (sampled && R > 8) throw std::runtime_error("screen_probe: a sampled group takes at most 8 rows");  // review 4 (H6): the policy kernels keep 8 draft tokens
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   cudaStream_t s = f.s;
@@ -198,9 +199,9 @@ void Engine::screen_probe(const uint16_t* h, int R, bool sampled, const Sampling
     CUDA_CHECK(cudaMemcpy(S.counts, counts, (size_t)VOCAB * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(S.pbits, pbits, ((size_t)VOCAB / 32 + 2) * 4, cudaMemcpyHostToDevice));
   }
-  int32_t vt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int32_t vt[TMAX] = {};  // review 4 (H6): TMAX rows (the buffer was 8 and R goes to 16)
   for (int i = 0; i < R; ++i) vt[i] = vtok[i];
-  CUDA_CHECK(cudaMemcpy(S.vtok, vt, 32, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(S.vtok, vt, sizeof vt, cudaMemcpyHostToDevice));
   auto mk = [&](bf16* y) {
     RGemvParams g{};
     g.T = R;
@@ -215,8 +216,8 @@ void Engine::screen_probe(const uint16_t* h, int R, bool sampled, const Sampling
     g.am_stride = AMS;
     return g;
   };
-  tfull.assign(8, 0);
-  tscr.assign(8, 0);
+  tfull.assign(TMAX, 0);
+  tscr.assign(TMAX, 0);
   {  // the full head
     RGemvParams g = mk(lf.as<bf16>());
     const int nblk = rgemv(g, s);

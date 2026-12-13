@@ -289,7 +289,8 @@ __global__ void mtp_chain_ctl_kernel(SpecDev* s, FastCtl* m1) {
   const int k = s->n_prod;
   float P = 1.f;
   for (int j = 0; j < k && j < 8; ++j) P *= s->conf[j];
-  const bool go = s->act != 0 && k >= 1 && k < 8 && (s->conf_tau <= 0.f || P >= s->conf_tau);
+  // review 4 (H5): a chain step never writes the drafter's rows at or beyond the slot's end
+  const bool go = s->act != 0 && k >= 1 && k < 8 && s->mpos < s->max_seq && (s->conf_tau <= 0.f || P >= s->conf_tau);
   s->act = go ? 1 : 0;
   if (go) {
     m1->tok = s->draft[k - 1];
@@ -297,6 +298,13 @@ __global__ void mtp_chain_ctl_kernel(SpecDev* s, FastCtl* m1) {
     m1->step = 0;
     m1->pad = s->pad;
     s->mpos += 1;
+  } else {
+    // review 4 (C2): the attention-side kernels of a skipped step still run (only the lm_head / pick read `act`). Point them at the pending token's own row of THIS sequence:
+    // the next catch-up rewrites it, whereas the stale m1->pos of an earlier cycle (or of another slot: mctl1 is shared) was a committed row / past this slot's end
+    m1->tok = s->tok;
+    m1->pos = s->pos;
+    m1->step = 0;
+    m1->pad = s->pad;
   }
 }
 __global__ void mtp_chain_arm_kernel(SpecDev* s) {

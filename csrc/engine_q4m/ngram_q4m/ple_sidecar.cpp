@@ -86,7 +86,7 @@ PleSource::~PleSource() {
 }
 
 void PleSource::pread_all(const TensorLoc& t, uint64_t off, void* dst, size_t n) const {
-  if (off + n > t.nbytes) throw SidecarError("read past the end of tensor " + t.name);
+  if (n > t.nbytes || off > t.nbytes - n) throw SidecarError("read past the end of tensor " + t.name);
   pread_exact(t.fd, dst, n, t.offset + off, t.name);
 }
 
@@ -99,6 +99,7 @@ std::unique_ptr<PleSource> PleSource::open(const std::string& dir, int layer) {
   } catch (const json::exception& e) {
     throw SidecarError(std::string("bad model.safetensors.index.json: ") + e.what());
   }
+  try {
   const json& wm = idx.at("weight_map");
   std::map<std::string, FileHdr> files;
   auto file_of = [&](const std::string& name) -> FileHdr* {
@@ -145,7 +146,7 @@ std::unique_ptr<PleSource> PleSource::open(const std::string& dir, int layer) {
     out.shape = it->at("shape").get<std::vector<int64_t>>();
     const auto off = it->at("data_offsets");
     const uint64_t b = off.at(0).get<uint64_t>(), e = off.at(1).get<uint64_t>();
-    if (e < b || fh->data_start + e > fh->size) throw SidecarError("tensor " + name + " lies outside " + f + " (truncated file?)");
+    if (e < b || e > fh->size - fh->data_start) throw SidecarError("tensor " + name + " lies outside " + f + " (truncated file?)");
     out.offset = fh->data_start + b;
     out.nbytes = e - b;
     out.file_size = fh->size;
@@ -157,7 +158,7 @@ std::unique_ptr<PleSource> PleSource::open(const std::string& dir, int layer) {
   for (int i = 0;; ++i) {
     TensorLoc w;
     if (!locate(emb + "shard_" + std::to_string(i) + ".weight", w)) break;
-    if (w.dtype != "F8_E4M3" || w.shape.size() != 2 || w.shape[1] != (int64_t)kRowBytes || w.nbytes != (uint64_t)w.shape[0] * kRowBytes)
+    if (w.dtype != "F8_E4M3" || w.shape.size() != 2 || w.shape[0] <= 0 || w.shape[1] != (int64_t)kRowBytes || w.nbytes != (uint64_t)w.shape[0] * kRowBytes)
       throw SidecarError("PLE shard " + std::to_string(i) + ": weight is not F8_E4M3 [rows][128]");
     p->shard_rows.push_back(w.shape[0]);
     p->w.push_back(std::move(w));
@@ -188,8 +189,12 @@ std::unique_ptr<PleSource> PleSource::open(const std::string& dir, int layer) {
     std::memcpy(&p->scale, &u, 4);
     if (!(p->scale > 0.f) || !std::isfinite(p->scale)) throw SidecarError("bad PLE weight_scale");
   }
-  if (p->offsets[kHeads - 1] + p->sizes[kHeads - 1] > p->rows) throw SidecarError("PLE table is smaller than the hash layout");
+  for (int h = 0; h < kHeads; ++h)  // review 4 (H15): every head, not only the last one
+    if (p->sizes[h] <= 0 || p->offsets[h] < 0 || p->offsets[h] > p->rows || p->sizes[h] > p->rows - p->offsets[h]) throw SidecarError("PLE table is smaller than the hash layout");
   return p;
+  } catch (const json::exception& e) {  // review 4 (H15): a malformed index / header is a SidecarError, not an escaping nlohmann exception
+    throw SidecarError(std::string("malformed checkpoint metadata: ") + e.what());
+  }
 }
 
 void PleSource::identity(uint8_t out[32]) {
@@ -242,7 +247,7 @@ std::string PleSource::identity_hex() {
 }
 
 void PleSource::read_rows(int64_t r0, int64_t n, uint8_t* out) {
-  if (r0 < 0 || n < 0 || r0 + n > rows) throw SidecarError("read_rows out of range");
+  if (r0 < 0 || n < 0 || n > rows || r0 > rows - n) throw SidecarError("read_rows out of range");
   while (n > 0) {
     const int sh = (int)std::min<int64_t>(r0 / rows_per_shard, shard_count - 1);
     const int64_t local = r0 - (int64_t)sh * rows_per_shard;
@@ -542,6 +547,7 @@ VerifyResult verify_sidecar(const VerifyOptions& o) {
   try {
     hd = read_sidecar_header(o.path);
     res.header_ok = true;
+    if ((int)hd.ple_layer != o.layer) err("the sidecar was built from PLE layer " + std::to_string(hd.ple_layer) + ", not " + std::to_string(o.layer));  // review 4 (H15)
   } catch (const SidecarError& e) {
     err(e.what());
     return res;

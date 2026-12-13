@@ -393,7 +393,7 @@ int launch(const RGemvParams& p, cudaStream_t s, int total) {
   for (int i = 0; i < p.nseg; ++i) (p.seg[i].aq ? nq : nr) = true;
   if (p.pro == PRO_GDNNORM || p.xq) nr = false, nq = true;
   const size_t smem = smem_bytes<KK, T>(nr, nq);
-  const int nb = occupancy<KK, T>(nr, nq);
+  const int nb = p.occ_cap > 0 ? std::min(p.occ_cap, occupancy<KK, T>(nr, nq)) : occupancy<KK, T>(nr, nq);
   const int warps = nb * num_sms() * 8;
   const int per_warp = std::max(1, (total + warps - 1) / warps);
   const int blocks = (total + 8 * per_warp - 1) / (8 * per_warp);
@@ -447,6 +447,7 @@ int rgemv(const RGemvParams& p, cudaStream_t s) {
     for (int t0 = 0; t0 < p.T; t0 += 8) {
       RGemvParams c = p;
       c.T = std::min(8, p.T - t0);
+      if (c.am_val) c.occ_cap = 1;  // review 4 (C3): one grid for every chunk, so that the argmax partials [0, nb) are all written (an 8-row chunk runs at 1 block per SM)
       if (c.x) c.x += (size_t)t0 * p.xstride;
       if (c.xq) c.xq += (size_t)t0 * p.xstride;
       if (c.z) c.z += (size_t)t0 * p.xstride;

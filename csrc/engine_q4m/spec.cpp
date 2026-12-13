@@ -1240,9 +1240,14 @@ std::vector<int32_t> Engine::spec_cycle() {
   if (ple_) {
     SpecDev lastp = S.last;  // PLD2: the rows of this cycle are staged from the drafts it really consumes
     if (pm > 0) std::memcpy(lastp.draft, pd, (size_t)pm * 4);
-    ple_spec_stage(lastp, T);  // this cycle's rows; the PLE kernel of layer 1 waits for them only if they are not there yet
-    ple_verify_post_launch(T);
-    ple_early_issue(S.dev, 0, f.s);  // early staging: the state after the verify graph (new pending token, first draft)
+    try {
+      ple_spec_stage(lastp, T);  // this cycle's rows; the PLE kernel of layer 1 waits for them only if they are not there yet
+      ple_verify_post_launch(T);
+      ple_early_issue(S.dev, 0, f.s);  // early staging: the state after the verify graph (new pending token, first draft)
+    } catch (...) {
+      S.fatal = true;  // review 4 (H13): the verify graph is already launched and has changed the device state with rows that never arrived
+      throw;
+    }
   }
   for (int i = 1; i < Kt && !skipc; ++i) {
     spec_run_graph(100 + vb + (spec_m1_on(S) ? 1024 : 0), o.graph, &Engine::spec_launch_chain, 0);
@@ -1729,7 +1734,7 @@ std::vector<int32_t> Engine::samp_counts() {
 void Engine::spec_sampler_test(const SamplingParams& sp, const uint16_t* lg, int R, const int32_t* counts, const uint32_t* pbits, const int32_t* vtok,
                                int pos, std::vector<float>& p, std::vector<float>& pacc, std::vector<int32_t>& res, std::vector<int32_t>& full, int flags) {
   spec_alloc();
-  if (R < 1 || R > TMAX) throw std::runtime_error("sampler_test: 1..8 rows");
+  if (R < 1 || R > 8) throw std::runtime_error("sampler_test: 1..8 rows");  // review 4 (H6): one group of the sampler kernels (8 draft tokens, the 8-entry result rows of sout)
   SpecCtx& S = *spec_;
   FastCtx& f = *fast_;
   SampDev d = make_sampdev(sp, vocab_valid_, flags);

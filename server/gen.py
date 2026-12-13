@@ -1,6 +1,8 @@
 """One generation: Session + OutputPipeline + timings, shared by the OpenAI and Anthropic front ends."""
 import asyncio
+import contextlib
 import logging
+import os
 import time
 
 from starlette.responses import StreamingResponse
@@ -49,6 +51,7 @@ class Gen:
         self.host = host
         self.tok = tok
         self.logprobs = logprobs
+        self._open_events = []  # review 4 (M3): the events() generators handed out; the streaming response closes them
         self.lps = []  # (lp, [(id, lp)]) per generated token (7.4)
         self.prompt = prompt
         self.P = len(prompt)
@@ -113,8 +116,15 @@ class Gen:
             out.append({"token": s, "logprob": lp, "bytes": by, "top_logprobs": tops})
         return out
 
-    async def events(self):
-        """Yields lists of pipeline events; an empty list is a keep-alive tick (no news in the last poll)."""
+    def events(self):
+        """Yields lists of pipeline events; an empty list is a keep-alive tick (no news in the last poll).
+        review 4 (M3): the generator is remembered so that GenStreamingResponse can aclose() it when a stream is abandoned at a yield (disconnect):
+        its finally (stats, _log, session release) then runs at once instead of at garbage collection."""
+        g = self._events()
+        self._open_events.append(g)
+        return g
+
+    async def _events(self):
         it = iterate(self.sess)
         cancelled_for_stop = False  # stop string, or the first call with parallel tool calls off
         try:
@@ -152,14 +162,15 @@ class Gen:
         rs, cs, calls = [], [], []
 
         async def run():
-            async for ev in self.events():
-                for k, v in ev:
-                    if k == "reasoning":
-                        rs.append(v)
-                    elif k == "content":
-                        cs.append(v)
-                    elif k == "tool_call":
-                        calls.append(v)
+            async with contextlib.aclosing(self.events()) as evs:
+                async for ev in evs:
+                    for k, v in ev:
+                        if k == "reasoning":
+                            rs.append(v)
+                        elif k == "content":
+                            cs.append(v)
+                        elif k == "tool_call":
+                            calls.append(v)
 
         task = asyncio.ensure_future(run())
         disconnected = False
@@ -231,6 +242,18 @@ class Gen:
                  f" tool_calls={self.pipe.tool_calls}" if self.pipe.tool_calls else "", f" error={self.error}" if self.error else "", conc)
 
 
+def debug_wanted(request):
+    """review 4 (M20): `x-dgxi-debug: 1` returns generated token ids and engine stats. Default: honoured when the server has no API key (as always:
+    an open server), refused when DGXI_API_KEY is set (a keyed server does not hand internals to every key holder) unless DGXI_DEBUG_HEADER=1.
+    DGXI_DEBUG_HEADER=0 refuses it always."""
+    if request.headers.get("x-dgxi-debug") != "1":
+        return False
+    mode = os.environ.get("DGXI_DEBUG_HEADER", "").strip()
+    if mode in ("0", "1"):
+        return mode == "1"
+    return not getattr(request.app.state.cfg, "api_key", "")
+
+
 class GenStreamingResponse(StreamingResponse):
     """A StreamingResponse that cancels the engine session when the response ends for any reason (H1/C9): a disconnect
     before the generator first runs, an exception while it yields the first frames, or a plain early close."""
@@ -244,3 +267,8 @@ class GenStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             self._gen.abort()
+            for g in list(getattr(self._gen, "_open_events", ())):  # review 4 (M3)
+                try:
+                    await g.aclose()
+                except Exception:  # noqa: BLE001 - already running / finished
+                    pass

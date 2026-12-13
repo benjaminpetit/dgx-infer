@@ -350,8 +350,8 @@ __global__ void rope3_kernel(bf16* x, int heads, long tstride, long hstride, con
 
 // X[row][s * 2048 + i] = feat[row][i] for the 4 HC streams (what embed_streams does with an embedding row)
 __global__ void inject_kernel(bf16* X, const bf16* feat) {
-  const size_t r = blockIdx.y;
-  const int i = blockIdx.x * 256 + threadIdx.x;
+  const size_t r = blockIdx.x;  // review 4 (H12): rows on grid x (grid y is capped at 65,535)
+  const int i = blockIdx.y * 256 + threadIdx.x;
   const bf16 v = feat[r * 2048 + i];
 #pragma unroll
   for (int s = 0; s < 4; ++s) X[r * 8192 + s * 2048 + i] = v;
@@ -424,7 +424,7 @@ void vis_rope3(bf16* x, int T, int heads, long tstride, long hstride, const int3
 
 void vis_inject_rows(bf16* X, const bf16* feat, int rows, cudaStream_t s) {
   if (rows <= 0) return;
-  inject_kernel<<<dim3(2048 / 256, (unsigned)rows), 256, 0, s>>>(X, feat);
+  inject_kernel<<<dim3((unsigned)rows, 2048 / 256), 256, 0, s>>>(X, feat);
   CUDA_CHECK(cudaGetLastError());
 }
 

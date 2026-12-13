@@ -10,13 +10,16 @@ BUILD=${BUILD:-build/q4m_build}   # Q3: BUILD=build/q4m_build_dev builds next to
 exec docker run --rm --entrypoint bash -u "$(id -u):$(id -g)" -e HOME=/tmp -e MODE="${1:-build}" -e BUILD="$BUILD" -e J="${J:-8}" -v "$PWD":/src -w /src "$IMG" -c '
 set -euo pipefail
 TOOLS=/src/build/.pytools
-export PATH="$TOOLS/bin:$PATH" PYTHONPATH="${PYTHONPATH:-}:$TOOLS"
+export PATH="$TOOLS/bin:$PATH" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLS"
 mkdir -p "$TOOLS"
-for t in cmake ninja; do command -v $t >/dev/null 2>&1 || pip install -q --target "$TOOLS" $t || pip install -q --break-system-packages --target "$TOOLS" $t; done
+# review 4 (M20): the pip target is shared by concurrent builds: one installer at a time
+exec 9>"$TOOLS.lock"; flock 9
+for t in cmake ninja; do command -v "$t" >/dev/null 2>&1 || pip install -q --target "$TOOLS" "$t" || pip install -q --break-system-packages --target "$TOOLS" "$t"; done
 python3 -c "import nanobind" 2>/dev/null || pip install -q --target "$TOOLS" nanobind || pip install -q --break-system-packages --target "$TOOLS" nanobind
-cmake -S /src -B /src/$BUILD -G Ninja -DCMAKE_BUILD_TYPE=Release -DDGXI_Q4M=ON -DDGXI_PYTHON=ON \
+flock -u 9
+cmake -S /src -B "/src/$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DDGXI_Q4M=ON -DDGXI_PYTHON=ON -DDGXI_CUDART_SHARED=ON \
   -DCMAKE_CUDA_COMPILER="$(command -v nvcc)" -DPython_EXECUTABLE="$(command -v python3)" \
   -Dnanobind_DIR="$(python3 -m nanobind --cmake_dir)" >/dev/null
-cmake --build /src/$BUILD -j ${J:-8} --target q4m_load_check _dgxi_q4m ngram_sidecar_q4m ngram_tests_q4m
-if [ "$MODE" = test ]; then PYTHONPATH=/src/$BUILD python3 -c "import _dgxi_q4m; print(\"import ok\", _dgxi_q4m.__file__)"; fi
+cmake --build "/src/$BUILD" -j "${J:-8}" --target q4m_load_check _dgxi_q4m ngram_sidecar_q4m ngram_tests_q4m
+if [ "$MODE" = test ]; then PYTHONPATH="/src/$BUILD" python3 -c "import _dgxi_q4m; print(\"import ok\", _dgxi_q4m.__file__)"; fi
 '

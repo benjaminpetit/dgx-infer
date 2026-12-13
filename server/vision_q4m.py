@@ -26,6 +26,7 @@ import json
 import math
 import os
 import struct
+import threading
 from io import BytesIO
 
 import numpy as np
@@ -247,20 +248,22 @@ def pixel_key(pixels, grid_h, grid_w):
 
 
 _THREADS_SET = []
+_THREADS_LOCK = threading.Lock()
 
 
 def _torch_threads(torch):
     """Cap torch's intra-op threads once (the server process has no other torch work): DGXI_IMAGE_THREADS, default min(8, torch's default). The result does not depend
     on the thread count (tests/server/test_q4m_vision_preproc.py)."""
-    if not _THREADS_SET:
-        _THREADS_SET.append(1)
-        try:
-            cur = torch.get_num_threads()
-            n = int(os.environ.get("DGXI_IMAGE_THREADS", "0")) or min(8, cur)
-            if n != cur:
-                torch.set_num_threads(max(1, n))
-        except (ValueError, RuntimeError):
-            pass
+    with _THREADS_LOCK:  # review 4 (L10): preprocess runs on several worker threads; the first caller sets, the others wait for it
+        if not _THREADS_SET:
+            _THREADS_SET.append(1)
+            try:
+                cur = torch.get_num_threads()
+                n = int(os.environ.get("DGXI_IMAGE_THREADS", "0")) or min(8, cur)
+                if n != cur:
+                    torch.set_num_threads(max(1, n))
+            except (ValueError, RuntimeError):
+                pass
 
 
 def preprocess(pil_rgb, pc, with_pixels=True):

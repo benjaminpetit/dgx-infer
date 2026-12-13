@@ -91,7 +91,7 @@ class VisionJob:
             total += p.n_tokens
             if cap and total > cap:
                 raise BadRequest(f"the images need {total} tokens; at most {cap} per request (--image-max-tokens)", code="too_many_image_tokens")
-            if total >= cfg.max_seq:
+            if total >= cfg.max_seq and not self.count_only:  # review 4 (L9): counting tokens is allowed to exceed the context
                 raise self._too_long(total)
         out, offs, prev = [], [], 0
         for pos, p in zip(pads, procs):
@@ -225,9 +225,9 @@ class VisionFront:
         pat = re.compile(re.escape(f"\x00dgxi-img-{nonce}-") + r"(\d+)\x00")
         for m in out:
             c = m.get("content")
-            if isinstance(c, str) and "\x00dgxi-img-" in c:
+            if isinstance(c, str) and f"\x00dgxi-img-{nonce}-" in c:  # review 4 (L9): this request's sentinel, not any text with the prefix
                 m["content"] = _split(c, pat, "\n\n" if m["role"] == "user" else "\n")
-        if prefill is not None and "\x00dgxi-img-" in prefill:
+        if prefill is not None and f"\x00dgxi-img-{nonce}-" in prefill:
             raise BadRequest("an image cannot be part of the assistant prefill")
         return out, prefill, job
 
@@ -295,7 +295,7 @@ class VisionFront:
         pat = re.compile(re.escape(f"\x00dgxi-img-{nonce}-") + r"(\d+)\x00")
         for m in out:
             c = m.get("content")
-            if isinstance(c, str) and "\x00dgxi-img-" in c:
+            if isinstance(c, str) and f"\x00dgxi-img-{nonce}-" in c:  # review 4 (L9): this request's sentinel, not any text with the prefix
                 m["content"] = _split(c, pat, "")
         return out, job
 

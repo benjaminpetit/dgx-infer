@@ -22,11 +22,12 @@ __global__ void __launch_bounds__(256) router_kernel(const bf16* logits, int32_t
   const float ex = expf(__fsub_rn(l, m));
   const float sum = block_sum<256>(ex, red);
   p[e] = __fdiv_rn(ex, sum);
+  if (!(p[e] >= 0.f)) p[e] = -1.f;  // review 4 (H16): NaN logits (any finite softmax is >= 0, so nothing else changes) still select 8 distinct experts
   __syncthreads();
   if (e == 0) {
     float wv[TOPK];
     for (int r = 0; r < TOPK; ++r) {
-      float best = -1.f;
+      float best = -1.5f;
       int bi = 0;
       for (int i = 0; i < NE; ++i)
         if (p[i] > best) {

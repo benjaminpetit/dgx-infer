@@ -13,6 +13,13 @@ option(DGXI_PYTHON "Build the _dgxi_q4m nanobind module" OFF)
 # H1/E1: the Python module must share the process's CUDA runtime (a static cudart inside _dgxi_q4m.so is a second runtime
 # instance next to PyTorch's / vLLM's); the standalone executables keep the static one unless asked.
 option(DGXI_CUDART_SHARED "Link the shared CUDA runtime (default ON with DGXI_PYTHON)" ${DGXI_PYTHON})
+if(DGXI_PYTHON AND NOT DGXI_CUDART_SHARED)
+  # review 4 (H20): the option above only sets the initial cache value; a build directory configured with DGXI_PYTHON=OFF earlier would keep the static runtime
+  message(STATUS "DGXI_PYTHON=ON: forcing DGXI_CUDART_SHARED=ON (a static cudart inside _dgxi_q4m.so is a second runtime instance)")
+  set(DGXI_CUDART_SHARED ON CACHE BOOL "Link the shared CUDA runtime (default ON with DGXI_PYTHON)" FORCE)
+endif()
+
+enable_testing()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -115,6 +122,7 @@ if(DGXI_Q4M)
   # Q8c PLE n-gram table offload to an NVMe sidecar (separate block so it merges cleanly): the sidecar library is csrc/engine_q4m/ngram_q4m (a copy of
   # PLE n-gram sidecar code for the Qwen4 table; namespace dgxi::ngram_q4m)
   add_subdirectory(csrc/engine_q4m/ngram_q4m)
+  add_test(NAME ngram_tests_q4m COMMAND ngram_tests_q4m)  # review 4 (L13): CPU only; `ctest --test-dir <build>`
   target_sources(dgxi_engine_q4m PRIVATE csrc/engine_q4m/ple_q4m_stage.cpp csrc/engine_q4m/ple_q4m_kernels.cu)
   # phase V (image input): vision tower and the mRoPE / injection glue (docs/qwen4_vision_plan.md)
   target_sources(dgxi_engine_q4m PRIVATE csrc/engine_q4m/vis_q4m.cu csrc/engine_q4m/vis_q4m.cpp csrc/engine_q4m/vis_q4m_seq.cpp)

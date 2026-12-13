@@ -418,6 +418,15 @@ def g8(env, corpus):
     check("G8 move: starts in a small slot, moves to slot 0 once, tokens == the same request in slot 0 from the start",
           t == ref_t and st["start_slot"] in (1, 2, 3) and st["slot"] == 0 and st["moves"] == 1 and w == ref_w, f"start {st['start_slot']} end {st['slot']} moves {st['moves']} n {len(t)} finish {w}")
     check("G8 move: the state the request leaves (end digest: KV, drafter rows) == the unmoved run", end_digest_of(st)[:2] == end_digest_of(ref_st)[:2] and len(end_digest_of(st)) == 4)
+    # (b2) review 4 (C1): the check above moves into a slot 0 that still holds the rows of the very same request (the reference ran there), so KV rows the move forgot to copy
+    # were still right. Here slot 0 first holds ANOTHER sequence (different tokens from row 0 on, as many rows as the moved one will have): every row the move does not copy is wrong.
+    D = corpus.stream(83, 2000)
+    env.run(D, N, cache=False, slot=0, stop=[])
+    t2, w2, st2 = env.run(P, N, cache=False, stop=[])
+    check("G8 move into a slot that holds another sequence's rows: tokens == the same request in slot 0 from the start (generated rows travel with the move)",
+          t2 == ref_t and st2["start_slot"] in (1, 2, 3) and st2["slot"] == 0 and st2["moves"] == 1 and w2 == ref_w,
+          f"start {st2['start_slot']} end {st2['slot']} moves {st2['moves']} n {len(t2)} first diff {_first_diff(t2, ref_t)} finish {w2}")
+    check("G8 move into a dirty slot: the end digest (KV, drafter rows) == the unmoved run", end_digest_of(st2)[:2] == end_digest_of(ref_st)[:2] and len(end_digest_of(st2)) == 4)
     # sampled
     kw = dict(temperature=0.8, top_k=40, seed=11, stop=[])
     rs_t, _, rs_st = env.run(P, N, cache=False, slot=0, **kw)

@@ -585,6 +585,10 @@ class Engine {
   };
   int vslot() const { return cur_ >= 0 && cur_ < kMaxSlots ? cur_ : 0; }
   const float* vis_rope_cs(const float* global) const { return vseq_[vslot()].on() ? vseq_[vslot()].cs.as<float>() : global; }
+  void vis_check_rows(int end) const {  // review 4 (H12): the sequence's rope table has V.T rows; a prefill chunk past it would read beyond the buffer
+    const VisSeq& V = vseq_[vslot()];
+    if (V.on() && end > V.T) throw std::runtime_error("images: a prefill chunk reaches row " + std::to_string(end) + " beyond the prompt's " + std::to_string(V.T) + " rows");
+  }
   void vis_inject(bf16* X, int row0, int n, cudaStream_t s);  // rows [row0, row0 + n) of the chunk X: image rows <- features
   void vis_ck_build(const bf16* raw, int nb, const bf16* ik_norm, bf16* ck, cudaStream_t s);  // ck_build with the bound slot's positions
   void vis_rope(bf16* x, int T, int heads, long tstride, long hstride, int pos0, int pos_stride);  // Q2 reference rope with the bound slot's positions

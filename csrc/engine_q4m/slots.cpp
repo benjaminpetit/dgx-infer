@@ -232,24 +232,45 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   const int cap_s = slot_cap(src), cap_d = slot_cap(dst);
   if (!xa.active) throw std::runtime_error("slot_move: the source sequence is not decoding");
   if (xb.active) throw std::runtime_error("slot_move: the destination slot is busy");
-  if (A.pos + 64 > cap_d) throw std::runtime_error("slot_move: the destination slot is too small");
+  if (xa.fatal) throw std::runtime_error("slot_move: the source sequence has failed");  // review 4 (H2)
+  SpecCtx& S = *spec_;
   CUDA_CHECK(cudaDeviceSynchronize());
-  const int rows = std::min(std::min(cap_s, cap_d), (A.pos + 64 + kPageRows - 1) / kPageRows * kPageRows);
+  // review 4 (C1): A.pos / pos_ is only written by the prefill and by spec_end; the live position of a decoding sequence is the SpecDev block of its slot
+  SpecDev h{};
+  CUDA_CHECK(cudaMemcpy(&h, S.devB + src, sizeof h, cudaMemcpyDeviceToHost));
+  const int cur_pos = std::max(std::max(A.pos, (int)xa.last.pos), (int)h.pos);
+  if (cur_pos + 64 > cap_d) throw std::runtime_error("slot_move: the destination slot is too small");
+  const int rows_cap = std::min(cap_s, cap_d) / kPageRows * kPageRows;  // whole pages only
+  if (cur_pos + 1 > rows_cap) throw std::runtime_error("slot_move: the committed rows do not fit in whole pages of both slots");
+  const int rows = std::min(rows_cap, (cur_pos + 64 + kPageRows - 1) / kPageRows * kPageRows);
   pages_copy(src, dst, 0, rows / kPageRows);
-  for (auto& [L, c] : A.kv) B.kv.at(L).len = c.len;
   auto d2d = [&](const DeviceBuffer& from, DeviceBuffer& to, size_t bytes) {
     CUDA_CHECK(cudaMemcpy(to.ptr, from.ptr, std::min(bytes, std::min(from.bytes, to.bytes)), cudaMemcpyDeviceToDevice));
   };
   for (auto& [L, g] : A.gdn) {
-    GdnState& h = B.gdn.at(L);
-    d2d(g.hist, h.hist, g.hist.bytes);
-    d2d(g.S, h.S, g.S.bytes);
+    GdnState& hs = B.gdn.at(L);
+    d2d(g.hist, hs.hist, g.hist.bytes);
+    d2d(g.S, hs.S, g.S.bytes);
     d2d(xa.S2.at(L), xb.S2.at(L), xa.S2.at(L).bytes);
   }
   d2d(A.ple_hist, B.ple_hist, A.ple_hist.bytes);
   for (auto& [L, c] : xa.ck) d2d(c, xb.ck.at(L), c.bytes);
   d2d(xa.mck, xb.mck, xa.mck.bytes);
-  B.pos = A.pos;
+  // device blocks of the speculation (per slot index): the SpecDev block (max_seq / max_new of the new slot), the drafter row, the sampler block, counts, prompt bits
+  SpecDev hd = h;
+  hd.max_seq = cap_d;
+  hd.max_new = new_max_new;
+  hd.done = 0;
+  CUDA_CHECK(cudaMemcpy(S.devB + dst, &hd, sizeof hd, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(S.mx2B + (size_t)dst * H4, S.mx2B + (size_t)src * H4, (size_t)H4 * 2, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(S.sampB + dst, S.sampB + src, sizeof(SampDev), cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(S.countsB + (size_t)dst * VOCAB, S.countsB + (size_t)src * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(S.qtokB + (size_t)dst * 8 * VOCAB, S.qtokB + (size_t)src * 8 * VOCAB, (size_t)8 * VOCAB * 4, cudaMemcpyDeviceToDevice));  // M1: the pending drafts' q
+  CUDA_CHECK(cudaMemcpy(S.pbitsB + (size_t)dst * (VOCAB / 32 + 2), S.pbitsB + (size_t)src * (VOCAB / 32 + 2), (size_t)(VOCAB / 32 + 2) * 4, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaDeviceSynchronize());
+  // review 4 (H2): the host state of the destination changes only after every device copy has succeeded
+  for (auto& [L, c] : A.kv) B.kv.at(L).len = (L == c_.n_layers) ? c.len : cur_pos;
+  B.pos = cur_pos;
   B.ple_ctx[0] = A.ple_ctx[0];
   B.ple_ctx[1] = A.ple_ctx[1];
   vis_slot_move(src, dst);  // phase V: the sequence's mRoPE positions and rope offset
@@ -258,6 +279,7 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   xb.o.max_new = new_max_new;
   xb.active = xa.active;
   xb.done = false;
+  xb.fatal = false;
   xb.T_next = xa.T_next;
   xb.K_next = xa.K_next;
   xb.ms_cycles = xa.ms_cycles;
@@ -278,26 +300,14 @@ void Engine::slot_move(int src, int dst, int new_max_new) {
   xb.pld_noq = xa.pld_noq;
   xa.pld_noq = false;
   xb.pst = xa.pst;  // PLD2
+  if (xb.pst.sk_slot == src) xb.pst.sk_slot = dst;  // review 4 (H2): the pending deferred chain flush follows the sequence
+  if (xb.pst.ev_slot == src) xb.pst.ev_slot = dst;
   xa.pst = PldMtpSt();
-  xb.nd = xa.nd;
-  xb.gnd = xa.gnd;
-  // device blocks of the speculation (per slot index): the SpecDev block (max_seq / max_new of the new slot), the drafter row, the sampler block, counts, prompt bits
-  SpecCtx& S = *spec_;
-  SpecDev h{};
-  CUDA_CHECK(cudaMemcpy(&h, S.devB + src, sizeof h, cudaMemcpyDeviceToHost));
-  h.max_seq = cap_d;
-  h.max_new = new_max_new;
-  h.done = 0;
-  CUDA_CHECK(cudaMemcpy(S.devB + dst, &h, sizeof h, cudaMemcpyHostToDevice));
+  xb.nd = xa.nd;  // xb.gnd stays: the destination's graphs were captured for its own draft vocabulary (review 4 H2)
   xb.last = xa.last;
   xb.last.max_seq = cap_d;
   xb.last.max_new = new_max_new;
   xb.last.done = 0;
-  CUDA_CHECK(cudaMemcpy(S.mx2B + (size_t)dst * H4, S.mx2B + (size_t)src * H4, (size_t)H4 * 2, cudaMemcpyDeviceToDevice));
-  CUDA_CHECK(cudaMemcpy(S.sampB + dst, S.sampB + src, sizeof(SampDev), cudaMemcpyDeviceToDevice));
-  CUDA_CHECK(cudaMemcpy(S.countsB + (size_t)dst * VOCAB, S.countsB + (size_t)src * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToDevice));
-  CUDA_CHECK(cudaMemcpy(S.qtokB + (size_t)dst * 8 * VOCAB, S.qtokB + (size_t)src * 8 * VOCAB, (size_t)8 * VOCAB * 4, cudaMemcpyDeviceToDevice));  // M1: the pending drafts' q
-  CUDA_CHECK(cudaMemcpy(S.pbitsB + (size_t)dst * (VOCAB / 32 + 2), S.pbitsB + (size_t)src * (VOCAB / 32 + 2), (size_t)(VOCAB / 32 + 2) * 4, cudaMemcpyDeviceToDevice));
   // the source is free
   xa.active = false;
   xa.done = false;

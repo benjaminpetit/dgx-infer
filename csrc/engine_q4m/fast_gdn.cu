@@ -8,6 +8,7 @@
 // in four ordered 32-element groups instead of sequentially (the only difference).
 #include "engine_q4m/fast.hpp"
 #include "engine_q4m/fast_common.cuh"
+#include "loader/common.hpp"
 
 namespace q4m {
 namespace {
@@ -97,7 +98,9 @@ void gdn_rec_seq(const bf16* conv, const bf16* aa, const bf16* bb, const float* 
                  cudaStream_t s) {
   for (int t = 0; t < T; ++t) {
     GdnStepArgs a{conv + (size_t)t * GDN_C, bb + (size_t)t * GDN_NV, aa + (size_t)t * GDN_NV, A_log, dt_bias, S, core + (size_t)t * 4096};
-    gdn_step(a, s);
+    // review 4 (C4): step t + 1 loads the state that step t stores: a plain launch (no programmatic overlap), the kernel reads S before its pdl_wait
+    gdn_step_kernel<<<dim3(2 * GDN_NV), dim3(256), 0, s>>>(a);
+    CUDA_CHECK(cudaGetLastError());
   }
 }
 

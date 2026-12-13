@@ -79,5 +79,9 @@ void scr_warm() {
   scr_nb<6>();
   scr_nb<7>();
   scr_nb<8>();
+  scr_warm_rows();  // review 4 (H7): T = 9..16 too, outside any stream capture
+  // review 4 (H7): the recompute kernel of T >= 10 rows needs more than the default 48 KB of dynamic shared memory
+  cudaFuncSetAttribute(scr_recompute_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 16 * (2048 + 2048 / 32 * 8) * (int)sizeof(bf16));
+  cudaGetLastError();
   rgemv_warm();
 }

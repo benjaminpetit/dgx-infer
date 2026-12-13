@@ -826,12 +826,39 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   if (n < 1 || n > kMaxSlots || n * 2 > TMAX) throw std::runtime_error("spec_cycle_batch: 1 to 4 slots");
   if (slots_.empty()) throw std::runtime_error("spec_cycle_batch: slots_init was not called");
   slot_park();
+  // review 4 (H4): every check that can fail runs before a slot gives up DFlash (a BatchSlotError used to strip it from the healthy slots of the plan as well)
+  {
+    int mask0 = 0, nd0 = 0;
+    std::vector<int> ord(n);
+    for (int i = 0; i < n; ++i) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return slots[a] < slots[b]; });
+    for (int k = 0; k < n; ++k) {
+      const int sl = slots[ord[k]];
+      if (sl < 0 || sl >= n_slots_ || (mask0 >> sl & 1)) throw std::runtime_error("spec_cycle_batch: bad or repeated slot");
+      SlotX& x = *slots_[sl].x;
+      if (inj_batch_slot_.load() == sl) {
+        inj_batch_slot_.store(-1);
+        throw BatchSlotError(sl, "injected batch plan failure (test seam)");
+      }
+      if (x.fatal) throw BatchSlotError(sl, "spec_cycle_batch: a staged-row check failed in an earlier cycle of slot " + std::to_string(sl));
+      if (!x.active || x.done) throw BatchSlotError(sl, "spec_cycle_batch: slot " + std::to_string(sl) + " is not decoding");
+      if (x.last.pos + 10 > slots_[sl].cap) throw BatchSlotError(sl, "spec_cycle_batch: no room left in the sequence");
+      if (k == 0) nd0 = x.nd;
+      else if (x.nd != nd0) throw BatchSlotError(sl, "spec_cycle_batch: slots with different draft vocabularies");
+      mask0 |= 1 << sl;
+    }
+  }
   // S2: a batched cycle is MTP (K = 1) and leaves the DFlash drafter state behind: the sequences of these slots give up DFlash for the rest of their request
   for (int sl : slots)
     if (sl >= 0 && sl < n_slots_) {
       // S3: a sampled DFlash sequence drew its pending draft from q (the walk's); from here on its drafts come from MTP, and they must keep being drawn from q and
       // verified against it (point-mass verification of a q-drawn draft is not exact), so the sequence switches M1 on for the rest of its request
-      if (slots_[sl].x->df && slots_[sl].x->sampling && slots_[sl].x->o.sp.temperature > 0.f) slots_[sl].x->o.q_draft = true;
+      if (slots_[sl].x->df && slots_[sl].x->sampling && slots_[sl].x->o.sp.temperature > 0.f) {
+        slots_[sl].x->o.q_draft = true;
+        // review 4 (H3): the q rows of the drafts that do not exist yet must be 0 outside the draft vocabulary (draft_sample_kernel clears only its own window); the pending drafts' rows stay
+        const int np = std::max(1, std::min(8, (int)slots_[sl].x->last.n_prod));
+        CUDA_CHECK(cudaMemsetAsync(spec_->qtokB + (size_t)sl * 8 * VOCAB + (size_t)np * VOCAB, 0, (size_t)(8 - np) * VOCAB * 4, fast_->s));
+      }
       slots_[sl].x->df = false;
       if (df_owner_slot_ == sl) df_owner_slot_ = -1;
     }
@@ -847,18 +874,9 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
   bool scr_all = scr_ready_;  // SH2: the screened lm_head runs only if every slot of the plan is eligible
   for (int k = 0; k < n; ++k) {
     const int sl = slots[order[k]];
-    if (sl < 0 || sl >= n_slots_ || (mask >> sl & 1)) throw std::runtime_error("spec_cycle_batch: bad or repeated slot");
     SlotX& x = *slots_[sl].x;
-    // review 3 (M5): these checks run before anything is launched: the error names the slot, the others are untouched and can be run again
-    if (inj_batch_slot_.load() == sl) {
-      inj_batch_slot_.store(-1);
-      throw BatchSlotError(sl, "injected batch plan failure (test seam)");
-    }
-    if (x.fatal) throw BatchSlotError(sl, "spec_cycle_batch: a staged-row check failed in an earlier cycle of slot " + std::to_string(sl));
-    if (!x.active || x.done) throw BatchSlotError(sl, "spec_cycle_batch: slot " + std::to_string(sl) + " is not decoding");
-    if (x.last.pos + 10 > slots_[sl].cap) throw BatchSlotError(sl, "spec_cycle_batch: no room left in the sequence");
+    // review 3 (M5) / review 4 (H4): the checks of this slot ran above, before any state changed
     if (k == 0) P.nd = x.nd;
-    else if (x.nd != P.nd) throw BatchSlotError(sl, "spec_cycle_batch: slots with different draft vocabularies");
     P.slot[k] = sl;
     P.samp[k] = x.sampling;
     P.m1[k] = spec_m1_on(x);
@@ -880,7 +898,8 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
       SlotX& x = *slots_[P.slot[k]].x;
       BrIn& b = in[k];
       b.ext = !P.m1[k] && !(x.o.tau > 0) && (brm != 3 || n <= 2);  // mode 3 = restricted: MTP chain rows only at n = 2 (PLD rows at any n when rows are spare)
-      b.n_prod = nprod[k] = std::max(1, x.last.n_prod);
+      b.n_prod = nprod[k] = x.pld_noq ? 1 : std::max(1, x.last.n_prod);  // review 4 (H4): after a PLD cycle without the query pass the block in draft[] is stale
+      x.pld_noq = false;
       constexpr double prior[3] = {0.80, 0.68, 0.55};
       constexpr double kW = 6.0;
       for (int j = 0; j < 3; ++j) b.al[j] = (x.last.acc_pos[j] - x.pst.off_acc[j] + kW * prior[j]) / (x.last.try_pos[j] - x.pst.off_try[j] + kW);
@@ -999,6 +1018,7 @@ void Engine::spec_cycle_batch(const std::vector<int>& slots, std::vector<std::ve
         } catch (...) {
         }
       }
+      for (int k = 0; k < P.n; ++k) slots_[P.slot[k]].x->fatal = true;  // review 4 (H13): the graph has already changed the state of every slot of the plan
       throw;
     }
     ple_verify_post_launch(P.rows);

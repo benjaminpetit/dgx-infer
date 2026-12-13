@@ -1,6 +1,7 @@
 """OpenAI-compatible routes: /v1/chat/completions, /v1/completions, /v1/models."""
 import asyncio
 import json
+import os
 import secrets
 import time
 import uuid
@@ -8,11 +9,11 @@ import uuid
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
-from server.convert import (BadRequest, PayloadTooLarge, build_prompt, check_prompt, max_new_of, openai_messages,
+from server.convert import (BadRequest, PayloadTooLarge, RequestTimeout, build_prompt, check_max_tokens, check_prompt, max_new_of, openai_messages,
                             openai_tool_spec, resolve_sampling, run_cpu, ServerBusy, stop_ids_of, stop_strings_of, template_kwargs,
                             thinking_kwargs)
 from server.engine import NotReady, Overloaded
-from server.gen import Gen, GenStreamingResponse, coalesce
+from server.gen import Gen, GenStreamingResponse, coalesce, debug_wanted
 
 PING_S = 10.0  # SSE comment keep-alive while queued or prefilling (a cold 128K prefill takes about 45 s); <= 15 s apart
 
@@ -40,12 +41,19 @@ def _call_json(c):
             "function": {"name": c.name, "arguments": json.dumps(c.args, ensure_ascii=False)}}
 
 
+def check_stream(body):
+    """review 4 (L10): "stream": "false" was truthy and switched streaming on."""
+    if body.get("stream") is not None and not isinstance(body["stream"], bool):
+        raise BadRequest("stream must be a boolean", param="stream")
+
+
 def _common_checks(body):
+    check_stream(body)
     n = body.get("n", 1)
-    if n not in (None, 1):
+    if n is not None and (isinstance(n, bool) or n != 1):  # review 4 (L10): True == 1
         raise BadRequest("only n = 1 is supported", param="n")
     rf = body.get("response_format")
-    if rf and not isinstance(rf, dict):
+    if rf is not None and not isinstance(rf, dict):  # review 4 (L10): [] / 0 / "" are not objects either
         raise BadRequest("response_format must be an object", param="response_format")
     if rf and rf.get("type") not in (None, "text"):
         raise BadRequest("response_format: only {\"type\": \"text\"} is supported", param="response_format")
@@ -94,21 +102,42 @@ def include_usage_of(body):
     return bool(so.get("include_usage"))
 
 
+def _admission_exempt():
+    from server.engine_q4m import _EXEMPT
+    return _EXEMPT.get()
+
+
+def _body_idle_s():
+    try:
+        return float(os.environ.get("DGXI_BODY_IDLE_S", "30"))
+    except ValueError:
+        return 30.0
+
+
 async def read_json_body(request):
     """The request body as a JSON object. H1/C8: capped at cfg.max_body_bytes (413), checked on Content-Length and on the
     bytes actually received (chunked bodies), before anything is parsed."""
     adm = getattr(request.app.state.host, "admission", None)
     if adm is not None:  # qwen4_moe: a full queue refuses before the body is read and parsed (review fixes, M2)
         adm.check()
-        adm.reading += 1  # review 3 (q10 M7): a body being received counts against the queue (N clients could buffer N x max-body-mib unseen)
+        rctr = "xreading" if _admission_exempt() else "reading"  # review 4 (H19): count_tokens bodies are counted apart
+        setattr(adm, rctr, getattr(adm, rctr) + 1)  # review 3 (q10 M7): a body being received counts against the queue (N clients could buffer N x max-body-mib unseen)
     try:
         limit = getattr(request.app.state.cfg, "max_body_bytes", 0)
         cl = request.headers.get("content-length")
-        if limit and cl and cl.isdigit() and int(cl) > limit:
+        if limit and cl and cl.isascii() and cl.isdigit() and len(cl) <= 20 and int(cl) > limit:  # review 4 (M5): int('²') raises ValueError
             raise PayloadTooLarge(f"the request body is larger than the {limit} byte limit", code="request_too_large")
         chunks, n = [], 0
         try:
-            async for c in request.stream():
+            it = request.stream().__aiter__()
+            idle = _body_idle_s() if adm is not None else 0.0
+            while True:
+                try:  # review 4 (H19): a stalled upload held a `reading` slot for ever; qwen4_moe: no chunk for DGXI_BODY_IDLE_S seconds ends it
+                    c = await (asyncio.wait_for(it.__anext__(), idle) if idle > 0 else it.__anext__())
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    raise RequestTimeout("the request body was not received in time", code="request_timeout")
                 n += len(c)
                 if limit and n > limit:
                     raise PayloadTooLarge(f"the request body is larger than the {limit} byte limit", code="request_too_large")
@@ -126,7 +155,7 @@ async def read_json_body(request):
             raise BadRequest("the request body is not valid JSON")
     finally:
         if adm is not None:
-            adm.reading -= 1
+            setattr(adm, rctr, getattr(adm, rctr) - 1)
     if not isinstance(body, dict):
         raise BadRequest("the request body must be a JSON object")
     return body
@@ -161,14 +190,29 @@ async def chat_completions(request):
         else:
             messages, job = vis.openai_messages(body)
         kw = thinking_kwargs(cfg.default_thinking)
-        kw.update(template_kwargs(body.get("chat_template_kwargs")))
+        ctk = template_kwargs(body.get("chat_template_kwargs"))
         effort = body.get("reasoning_effort")
         if effort and tmpl.supports_reasoning_effort:
             if not isinstance(effort, str):
                 raise BadRequest("reasoning_effort must be a string", param="reasoning_effort")
+            if "enable_thinking" not in ctk:
+                kw.pop("enable_thinking", None)  # review 4 (M2): the request's effort replaces the server default; both together are a template conflict
+        kw.update(ctk)
+        if effort and tmpl.supports_reasoning_effort:
             kw.setdefault("reasoning_effort", effort)
         if tspec.forced_prefix:
             kw["enable_thinking"] = False
+            kw.pop("reasoning_effort", None)  # review 4 (M2): thinking is forced off; an effort would conflict with it
+        # review 4 (M4): the cheap validation runs before the expensive prompt build (tokenisation, image fetch and decode)
+        max_tokens, max_param = body.get("max_completion_tokens"), "max_completion_tokens"
+        if max_tokens is None:  # D6: an explicit null max_completion_tokens does not shadow max_tokens
+            max_tokens, max_param = body.get("max_tokens"), "max_tokens"
+        check_max_tokens(max_tokens, max_param)
+        sampling, _ = resolve_sampling(cfg, body)
+        stops = stop_strings_of(body.get("stop"))
+        stop_ids = stop_ids_of(cfg, body.get("stop_token_ids"))
+        nlp = chat_logprobs_of(body)
+        include_usage = include_usage_of(body)
         try:  # H1/C8: Jinja2 + tokenization of a 100K+ token prompt must not stall the event loop (SSE, pings, /health)
             _, ids, start_reasoning = await run_cpu(app.host, build_prompt if job is None else job.build_prompt, tmpl, messages,
                                                     tools=tspec.tools, suffix=tspec.forced_prefix, **kw)
@@ -178,19 +222,11 @@ async def chat_completions(request):
             raise BadRequest(f"chat template: {ex}")
         P = len(ids)
         check_prompt(cfg, P)
-        max_tokens = body.get("max_completion_tokens")
-        if max_tokens is None:  # D6: an explicit null max_completion_tokens does not shadow max_tokens
-            max_tokens = body.get("max_tokens")
-        max_new = max_new_of(cfg, P, max_tokens)
-        sampling, _ = resolve_sampling(cfg, body)
-        stops = stop_strings_of(body.get("stop"))
-        stop_ids = stop_ids_of(cfg, body.get("stop_token_ids"))
-        nlp = chat_logprobs_of(body)
-        include_usage = include_usage_of(body)
+        max_new = max_new_of(cfg, P, max_tokens, max_param)
     except BadRequest as ex:
         return oai_error(ex.status, str(ex), code=ex.code, param=ex.param)
     include_reasoning = body.get("include_reasoning", True) is not False
-    debug = request.headers.get("x-dgxi-debug") == "1"
+    debug = debug_wanted(request)
     g = Gen(app.host, app.tok, ids, max_new, stop_ids, stops, sampling, start_reasoning, api="chat", debug=debug,
             tools=tspec, logprobs=nlp)
     err = _start(g)
@@ -277,8 +313,15 @@ async def completions(request):
         for k in ("echo", "suffix"):
             if body.get(k):
                 raise BadRequest(f"{k} is not supported", param=k)
-        if body.get("best_of", 1) not in (None, 1):
+        bo = body.get("best_of", 1)
+        if bo is not None and (isinstance(bo, bool) or bo != 1):
             raise BadRequest("best_of > 1 is not supported", param="best_of")
+        check_max_tokens(body.get("max_tokens", 16))  # review 4 (M4): validation before the tokenisation
+        sampling, _ = resolve_sampling(cfg, body)
+        stops = stop_strings_of(body.get("stop"))
+        stop_ids = stop_ids_of(cfg, body.get("stop_token_ids"))
+        nlp = _int_in(body.get("logprobs"), 0, 20, "logprobs")
+        include_usage = include_usage_of(body)
         prompt = body.get("prompt")
         if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], (str, list)):
             prompt = prompt[0]
@@ -295,14 +338,9 @@ async def completions(request):
         P = len(ids)
         check_prompt(cfg, P)
         max_new = max_new_of(cfg, P, body.get("max_tokens", 16))
-        sampling, _ = resolve_sampling(cfg, body)
-        stops = stop_strings_of(body.get("stop"))
-        stop_ids = stop_ids_of(cfg, body.get("stop_token_ids"))
-        nlp = _int_in(body.get("logprobs"), 0, 20, "logprobs")
-        include_usage = include_usage_of(body)
     except BadRequest as ex:
         return oai_error(ex.status, str(ex), code=ex.code, param=ex.param)
-    debug = request.headers.get("x-dgxi-debug") == "1"
+    debug = debug_wanted(request)
     g = Gen(app.host, tok, ids, max_new, stop_ids, stops, sampling, None, api="completions", debug=debug, logprobs=nlp)
     err = _start(g)
     if err is not None:
